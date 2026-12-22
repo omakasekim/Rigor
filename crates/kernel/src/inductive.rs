@@ -297,7 +297,7 @@ pub fn check_inductive_block(
         })
         .collect();
     for &rn in &rec_names {
-        if decls.contains_key(&rn) { return Err(KernelError::DuplicateDeclaration(rn)); }
+        if decls.contains_key(&rn) || seen.contains(&rn) { return Err(KernelError::DuplicateDeclaration(rn)); }
     }
 
     // 3. Validate all constructors (original + expanded nested) for universe bounds and strict positivity.

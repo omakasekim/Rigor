@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0] - 2026-12-22
+
+### Fixed (kernel soundness)
+- An inductive whose constructor had the same name as its generated recursor (`inductive T | rec : T`)
+  was accepted: the recursor `T.rec` silently replaced the constructor `T.rec`, leaving an inductive
+  whose constructor entry is a recursor. Generated recursor names are now checked against the block's
+  own type and constructor names, and such a block is rejected with `DuplicateDeclaration`.
+- A projection over that malformed structure hit `unreachable!` in `infer_proj`, so a crafted export
+  could crash the CLI or the browser build. It now returns `InvalidProjection`.
+- Found by mutation fuzzing of `Init.Prelude` exports (54k mutated files after the fix, 0 panics);
+  regression test `rejects_constructor_named_like_the_generated_recursor` fails on 0.3.0.
+
 ## [0.3.0] - 2026-11-27
 
 ### Added

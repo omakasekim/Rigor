@@ -575,3 +575,40 @@ fn unit_like_structures_are_definitionally_equal_but_others_are_not() {
     assert!(check(&mut env, u_c, "U").is_ok(), "terms of a field-less structure are equal");
     assert!(matches!(check(&mut env, w_c, "W"), Err(KernelError::TypeMismatch { .. })), "terms of a structure with a field are not");
 }
+
+#[test]
+fn rejects_constructor_named_like_the_generated_recursor() {
+    // `inductive T | rec : T` used to be accepted: the generated recursor `T.rec` silently
+    // replaced the constructor `T.rec`, leaving a structure whose constructor is a recursor
+    // (a later projection hit `unreachable!` in the kernel).
+    let mut env = Environment::new();
+    let l1 = env.arena.lvl_nat(1);
+    let type0 = env.arena.sort(l1);
+    let t_n = env.arena.name_from_path("T");
+    let rec_n = env.arena.name_from_path("T.rec");
+    let t_c = env.arena.const_(t_n, []);
+    let res = env.add_inductive(InductiveSpec {
+        level_params: Box::new([]),
+        num_params: 0,
+        types: vec![InductiveTypeSpec { name: t_n, ty: type0, ctors: vec![(rec_n, t_c)] }],
+    });
+    assert_eq!(res, Err(KernelError::DuplicateDeclaration(rec_n)));
+
+    // Same for a projection over such a structure: must be an error, never a panic.
+    let x_n = env.arena.name_from_path("x");
+    let _ = env.add_decl(Declaration::Axiom { name: x_n, level_params: Box::new([]), ty: t_c });
+    let x_c = env.arena.const_(x_n, []);
+    let p = env.arena.proj(t_n, 0, x_c);
+    let d_n = env.arena.name_from_path("d");
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        env.add_decl(Declaration::Definition {
+            name: d_n,
+            level_params: Box::new([]),
+            ty: t_c,
+            val: p,
+            hint: ReducibilityHint::Abbrev,
+        })
+    }));
+    assert!(r.is_ok(), "kernel panicked on a projection");
+    assert!(r.unwrap().is_err());
+}

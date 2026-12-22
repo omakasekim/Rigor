@@ -203,7 +203,7 @@ impl<'a> TypeChecker<'a> {
             return Err(err("projection requires a non-mutual, 0-index, 1-constructor structure"));
         }
         let Some(Declaration::Constructor(ctor)) = self.decls.get(&ind.ctors[0]) else {
-            unreachable!("structure constructor missing");
+            return Err(err("structure constructor missing"));
         };
         if idx >= ctor.num_fields {
             return Err(err("field index out of bounds"));
