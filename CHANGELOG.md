@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased
+
+### Fixed (kernel soundness: each of these let a crafted export prove `False`)
+- The recursor of an inductive type in `Sort u` could eliminate into any universe, although the type is
+  a proposition for `u = 0`. It now follows Lean's rule and eliminates into `Prop` only, unless the
+  type has at most one constructor whose fields are proofs or indices.
+- Literal arithmetic was used for anything named `Nat.add`, `Nat.sub`, `Nat.mul`, `Nat.pow`, `Nat.div`,
+  `Nat.mod`, `Nat.gcd`, `Nat.log2`, `Nat.beq`, `Nat.ble`, `Nat.land`, `Nat.lor`, `Nat.xor`, `Nat.shiftLeft` or
+  `Nat.shiftRight`, whatever its definition. A shortcut is now used only after the definition was
+  checked (recursion equations, or the known definitions of Lean v4.33.1 and v4.36.0-rc1).
+- `Nat` and `String` literals were accepted for any type of that name, even an empty one.
+- A user type named `T._nested_1` was confused with the auxiliary type of a nested inductive `T`, and
+  a constructor could mention that name without it being declared.
+
+### Fixed (other rules)
+- Mutual and nested inductive types must share one universe; the indices of a constructor's result
+  must not mention the type; quotients need Lean's `Eq` and do not replace existing declarations;
+  structure eta compares the parameters; `add_decl` takes no ready-made recursors.
+- Recursors, field counts and quotient types in the export are compared with the generated ones.
+- One NDJSON line holds exactly one record: a theorem beside another key was skipped without a
+  message. Duplicate keys, ids defined twice, `partial` definitions and malformed safety flags are errors.
+- An axiom counts as standard by its statement (`axiom propext : False` passed
+  `--allow-axioms propext`), names with a dot inside a component print as `«a.b»`, and string
+  literals carry the axioms of the functions they stand for.
+- A file without declarations is an error instead of `CHECK_OK`.
+
+### Added
+- Limits on steps, recursion depth, term height and universe size, reported as "not checked, resource
+  limit reached" (exit code 1) instead of a stack overflow or an endless loop. `--max-steps N`.
+- `--check` lists the axioms in use and warns about `sorryAx`; the browser's `check` returns
+  `non_standard_axioms` and `sorry_theorems`.
+- `rigor-bench --builtins <file>` shows which arithmetic shortcuts an export justifies.
+- Tests: hand-made false proofs in every checking mode, arithmetic against the unfolded definitions
+  and a machine-integer model, truncated and mutated exports.
+
+### Changed
+- README: the kernel's size, the number of documented mutants and the memory use were out of date.
+
 ## [0.4.0] - 2026-12-22
 
 ### Fixed (kernel soundness)
