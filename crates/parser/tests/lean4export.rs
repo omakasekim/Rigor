@@ -104,14 +104,6 @@ const INIT_STD_EXPORT: &str = "\
 -- 4. Quotient primitives (#QUOT)
 #QUOT
 
--- 5. String (abstract type via #AX) + #ELS UTF-8 literal \"hello\"
-#AX 12 1
-22 #EC 12
-23 #ELS 68 65 6c 6c 6f
-24 #ELS
--- Std.greeting : String := \"hello\"
-#DEF 26 22 23 R 1
-
 -- 6. Prod.{u, v} inductive using #UM level
 -- Prod : Type u → Type v → Type (max u v)  (here Sort u → Sort v → Sort (max u v) at Type level: u+1, v+1)
 9 #US 3
@@ -154,6 +146,27 @@ const INIT_STD_EXPORT: &str = "\
 50 #EP #BD 39 5 49
 51 #EP #BD 37 25 50
 #IND 1 22 37 2 23 46 24 51 8
+
+-- 7b. Char, String and String.ofList, which give #ELS literals their meaning
+46 #NS 0 Char
+47 #NS 46 ofNat
+48 #NS 12 wrap
+49 #NS 12 ofList
+500 #EC 1
+501 #EC 46
+502 #EP #BD 0 500 501
+#IND 0 46 1 1 47 502
+22 #EC 12
+503 #EC 22 0
+504 #EA 503 501
+505 #EP #BD 0 504 22
+#IND 0 12 1 1 48 505
+506 #EC 48
+#DEF 49 505 506 A
+23 #ELS 68 65 6c 6c 6f
+24 #ELS
+-- Std.greeting : String := \"hello\"
+#DEF 26 22 23 R 1
 
 -- 8. Nat.add via Nat.rec + #ELN literals
 52 #EC 2
@@ -270,10 +283,10 @@ const INIT_STD_EXPORT: &str = "\
 fn test_full_init_std_lean4export_all_22_directives() {
     let (env, stats) = parse_str(INIT_STD_EXPORT).expect("full lean4export stream must verify cleanly");
     assert_eq!(stats.version.as_deref(), Some("0.1.4"));
-    assert_eq!(stats.inductives, 6); // Nat, Bool, Eq, Prod, Option, List
+    assert_eq!(stats.inductives, 8); // Nat, Bool, Eq, Prod, Option, List, Char, String
     assert_eq!(stats.quots, 1);
-    assert_eq!(stats.axioms, 2); // String, my_axiom
-    assert_eq!(stats.defs, 6); // greeting, Nat.add, abbrev_two, opaque_hint_def, poly_id, Std.42
+    assert_eq!(stats.axioms, 1); // my_axiom (an axiom for `String` gives its literals no meaning)
+    assert_eq!(stats.defs, 7); // greeting, String.ofList, Nat.add, abbrev_two, opaque_hint_def, poly_id, Std.42
     assert_eq!(stats.opaques, 1); // opaque_five
     assert_eq!(stats.theorems, 3); // add_2_3_eq_5, pair_fst, quot_compute
     assert!(env.len() > 25);

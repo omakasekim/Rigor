@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arena;
+mod builtins;
 pub mod check;
 pub mod env;
 pub mod error;
@@ -14,8 +15,8 @@ pub mod nat;
 pub mod reduce;
 
 pub use arena::{
-    Arena, BinderInfo, ExprData, ExprId, FVarId, LevelData, LevelId, LevelListId, LitId, Literal,
-    NameId,
+    Arena, BinderInfo, ExprData, ExprId, FVarId, LevelData, LevelId, LevelListId, Limits, LitId,
+    Literal, NameId,
 };
 pub use check::TypeChecker;
 pub use env::{

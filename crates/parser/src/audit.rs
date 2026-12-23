@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rigor_kernel::{Arena, Declaration, Environment, ExprData, ExprId, NameId};
+use rigor_kernel::{Arena, Declaration, Environment, ExprData, ExprId, LevelData, Literal, NameId};
 
 use crate::pretty::{format_expr, format_name};
 
@@ -110,7 +110,69 @@ pub struct PolicyViolation {
     pub reason: String,
 }
 
-/// Returns true if `name` is one of Lean 4's three standard classical axioms.
+/// Whether the axiom `id` is one of Lean's three standard ones: the name and the statement, and
+/// the meaning of the constants in it. `axiom propext : False` is not `propext`.
+pub fn is_genuine_standard_axiom(env: &Environment, id: NameId) -> bool {
+    // (declaration, its type in the notation of `canonical`)
+    const EQ: [(&str, &str); 2] = [("Eq", "(S0 -> (#0 -> (#1 -> P)))"), ("Eq.refl", "(S0 -> (#0 -> (((Eq.{0} #1) #0) #0)))")];
+    const IFF: [(&str, &str); 2] = [("Iff", "(P -> (P -> P))"), ("Iff.intro", "(P -> (P -> ((#1 -> #1) -> ((#1 -> #3) -> ((Iff #3) #2)))))")];
+    const NONEMPTY: [(&str, &str); 2] = [("Nonempty", "(S0 -> P)"), ("Nonempty.intro", "(S0 -> (#0 -> (Nonempty.{0} #1)))")];
+    let name = format_name(&env.arena, id);
+    let (own, parts): (&str, &[(&str, &str)]) = match name.as_str() {
+        "propext" => ("(P -> (P -> (((Iff #1) #0) -> (((Eq.{1} P) #2) #1))))", &[EQ[0], EQ[1], IFF[0], IFF[1]]),
+        "Quot.sound" => (
+            "(S0 -> ((#0 -> (#1 -> P)) -> (#1 -> (#2 -> (((#2 #1) #0) -> (((Eq.{0} ((Quot.{0} #4) #3)) (((Quot.mk.{0} #4) #3) #2)) (((Quot.mk.{0} #4) #3) #1)))))))",
+            &EQ,
+        ),
+        "Classical.choice" => ("(S0 -> ((Nonempty.{0} #0) -> #1))", &NONEMPTY),
+        _ => return false,
+    };
+    let matches = |id: NameId, want: &str| env.get(id).is_some_and(|d| canonical(&env.arena, d.level_params(), d.ty()).as_deref() == Some(want));
+    matches(id, own)
+        && matches!(env.get(id), Some(Declaration::Axiom { .. }))
+        && (name != "Quot.sound" || env.arena.find_name("Quot.mk").is_some_and(|n| matches!(env.get(n), Some(Declaration::Quot { .. }))))
+        && parts.chunks(2).all(|p| {
+            let (Some(ind), Some(ctor)) = (env.arena.find_name(p[0].0), env.arena.find_name(p[1].0)) else { return false };
+            matches!(env.get(ind), Some(Declaration::Inductive(i)) if *i.ctors == [ctor])
+                && matches(ind, p[0].1)
+                && matches(ctor, p[1].1)
+        })
+}
+
+/// Fully explicit text of a short type, without binder names: `P` is `Prop`, `S<level>` a sort,
+/// `#i` a bound variable. The first universe parameter is written `0`. `None` if it is long.
+fn canonical(arena: &Arena, params: &[NameId], e: ExprId) -> Option<String> {
+    fn level(arena: &Arena, params: &[NameId], l: rigor_kernel::LevelId) -> Option<String> {
+        match arena.get_level(l) {
+            LevelData::Param(p) => params.iter().position(|q| q == p).map(|i| i.to_string()),
+            LevelData::Succ(z) if *z == Arena::LEVEL_ZERO => Some("1".into()),
+            _ => None,
+        }
+    }
+    fn go(arena: &Arena, params: &[NameId], e: ExprId, depth: usize, out: &mut String) -> Option<()> {
+        if depth > 32 || out.len() > 1000 { return None; }
+        match *arena.get_expr(e) {
+            ExprData::Sort(l) if l == Arena::LEVEL_ZERO => out.push('P'),
+            ExprData::Sort(l) => { out.push('S'); out.push_str(&level(arena, params, l)?); }
+            ExprData::BVar(i) => { out.push('#'); out.push_str(&i.to_string()); }
+            ExprData::Const(n, ls) => {
+                out.push_str(&format_name(arena, n));
+                for &l in arena.get_level_list(ls) { out.push_str(".{"); out.push_str(&level(arena, params, l)?); out.push('}'); }
+            }
+            ExprData::App(f, a) => { out.push('('); go(arena, params, f, depth + 1, out)?; out.push(' '); go(arena, params, a, depth + 1, out)?; out.push(')'); }
+            ExprData::Pi { ty, body, .. } => { out.push('('); go(arena, params, ty, depth + 1, out)?; out.push_str(" -> "); go(arena, params, body, depth + 1, out)?; out.push(')'); }
+            _ => return None,
+        }
+        Some(())
+    }
+    // "0" stands for the first parameter and "1" for `Type`'s level, so allow one parameter only.
+    if params.len() > 1 { return None; }
+    let mut out = String::new();
+    go(arena, params, e, 0, &mut out).map(|()| out)
+}
+
+/// Returns true if `name` is one of Lean 4's three standard classical axioms. This looks at the
+/// name only; see [`is_genuine_standard_axiom`].
 pub fn is_standard_axiom(name: &str) -> bool {
     STANDARD_AXIOMS.contains(&name)
 }
@@ -181,7 +243,16 @@ fn collect_expr_consts(
                 stack.push(val);
                 stack.push(body);
             }
-            ExprData::BVar(_) | ExprData::FVar(_) | ExprData::Sort(_) | ExprData::Lit(_) => {}
+            // A string literal abbreviates `String.ofList [Char.ofNat 97, ...]`, so it depends on
+            // whatever these are defined with.
+            ExprData::Lit(l) => {
+                let implied: &[&str] = match arena.get_lit(l) {
+                    Literal::Nat(_) => &["Nat"],
+                    Literal::Str(_) => &["String", "List", "Char.ofNat", arena.string_literal_head().unwrap_or("String")],
+                };
+                out.extend(implied.iter().filter_map(|p| arena.find_name(p)));
+            }
+            ExprData::BVar(_) | ExprData::FVar(_) | ExprData::Sort(_) => {}
         }
     }
 }
@@ -248,6 +319,7 @@ pub fn inspect_decl(env: &Environment, target: NameId) -> Option<DeclInspection>
     let mut seen_exprs = HashSet::new();
     let mut worklist = vec![target];
     let mut axioms = Vec::new();
+    let mut non_standard_axioms = Vec::new();
     let mut uses_quot = false;
 
     while let Some(cur) = worklist.pop() {
@@ -260,6 +332,9 @@ pub fn inspect_decl(env: &Environment, target: NameId) -> Option<DeclInspection>
         match d {
             Declaration::Axiom { .. } => {
                 axioms.push(format_name(&env.arena, cur));
+                if !is_genuine_standard_axiom(env, cur) {
+                    non_standard_axioms.push(format_name(&env.arena, cur));
+                }
             }
             Declaration::Quot { .. } => {
                 uses_quot = true;
@@ -276,11 +351,8 @@ pub fn inspect_decl(env: &Environment, target: NameId) -> Option<DeclInspection>
 
     axioms.sort();
     axioms.dedup();
-    let non_standard_axioms: Vec<String> = axioms
-        .iter()
-        .filter(|a| !is_standard_axiom(a))
-        .cloned()
-        .collect();
+    non_standard_axioms.sort();
+    non_standard_axioms.dedup();
     let uses_sorry = axioms.iter().any(|a| is_sorry_axiom(a));
     let level_params = root_decl
         .level_params()
@@ -330,7 +402,7 @@ pub fn audit_environment(env: &Environment) -> AuditReport {
 
     for ax_id in axiom_ids {
         let ax_name = format_name(&env.arena, ax_id);
-        let is_std = is_standard_axiom(&ax_name);
+        let is_std = is_genuine_standard_axiom(env, ax_id);
         let is_sorry = is_sorry_axiom(&ax_name);
         let is_trust = is_trust_extending_axiom(&ax_name);
 
@@ -419,10 +491,17 @@ pub fn check_axiom_policy(report: &AuditReport, policy: &AxiomPolicy) -> Vec<Pol
                         ax.name, ax.dependent_decls
                     ),
                 });
+            } else if is_standard_axiom(&ax.name) && !ax.is_standard {
+                violations.push(PolicyViolation { decl: None, axiom: ax.name.clone(), reason: impostor(&ax.name) });
             }
         }
     }
     violations
+}
+
+/// The allowlist names Lean's axiom, and this one only shares its name.
+fn impostor(name: &str) -> String {
+    format!("axiom '{name}' is declared with another meaning than Lean's axiom of that name")
 }
 
 /// Evaluate an [`AxiomPolicy`] against a single declaration's [`DeclInspection`].
@@ -452,6 +531,8 @@ pub fn check_decl_policy(
                         inspection.name, ax
                     ),
                 });
+            } else if is_standard_axiom(ax) && inspection.non_standard_axioms.contains(ax) {
+                violations.push(PolicyViolation { decl: Some(inspection.name.clone()), axiom: ax.clone(), reason: impostor(ax) });
             }
         }
     }

@@ -10,7 +10,7 @@ use crate::expr::{
     instantiate1, instantiate_level_params, replace_expr,
 };
 use crate::hash::FxHashMap;
-use crate::level::{level_eq, level_is_zero, level_leq};
+use crate::level::{level_eq, level_is_nonzero, level_is_zero, level_leq};
 
 #[derive(Debug, Clone)]
 pub struct InductiveTypeSpec {
@@ -156,8 +156,23 @@ pub fn check_inductive_block(
         for _ in &hdr_params { tc.pop_local(); }
     }
 
+    // The members of a mutual block share one universe (Lean's rule).
+    for p in &parsed_inds[1..] {
+        if !level_eq(arena, p.res_lvl, parsed_inds[0].res_lvl) {
+            return Err(KernelError::InvalidInductive("mutual inductive types must live in the same universe".into()));
+        }
+    }
     for p in &parsed_inds {
-        work_decls.insert(p.name, ind_info(spec, p, orig_names.clone().into(), false, !p.is_prop));
+        work_decls.insert(p.name, ind_info(spec, p, orig_names.clone().into(), false, false));
+    }
+    // Check the constructor types as the user wrote them, before any auxiliary name exists that
+    // they could refer to.
+    {
+        let mut tc = TypeChecker::new(&work_decls, arena);
+        for &(_, cty) in spec.types.iter().flat_map(|t| &t.ctors) {
+            expr_check_level_params(tc.arena, cty, &spec.level_params)?;
+            tc.infer_sort(cty)?;
+        }
     }
 
     // 2. Discover & expand any nested inductives (e.g., `Array Syntax`, `List Syntax`) into
@@ -210,8 +225,14 @@ pub fn check_inductive_block(
                                             {
                                                 ex.aux_name
                                             } else {
-                                                let idx = nested_aux.len() + new_aux_to_add.len() + 1;
-                                                let an = tc.arena.name_str(spec.types[0].name, &format!("_nested_{idx}"));
+                                                // a name nobody uses: the user may have declared `T._nested_1`
+                                                let mut idx = nested_aux.len() + new_aux_to_add.len() + 1;
+                                                let an = loop {
+                                                    let an = tc.arena.name_str(spec.types[0].name, &format!("_nested_{idx}"));
+                                                    if !decls.contains_key(&an) && !seen.contains(&an)
+                                                        && !nested_aux.iter().chain(new_aux_to_add.iter().map(|(_, _, x)| x)).any(|x| x.aux_name == an) { break an; }
+                                                    idx += 1;
+                                                };
                                                 let aux_head = tc.arena.const_(an, &param_lvls);
                                                 let aux_app = tc.arena.app_n(aux_head, &p_fve);
                                                 // Build auxiliary type: instantiate `ji.ty` with `jlvls` & `args[..jnp]`, wrap `p_fvs`.
@@ -279,7 +300,10 @@ pub fn check_inductive_block(
                 for _ in &p_fvs { tc.pop_local(); }
                 drop(tc);
                 for (its, pi, aux) in new_aux_to_add {
-                    work_decls.insert(pi.name, ind_info(spec, &pi, Box::new([pi.name]), true, !pi.is_prop));
+                    if !level_eq(arena, pi.res_lvl, parsed_inds[0].res_lvl) {
+                        return Err(KernelError::InvalidInductive("nested inductive types must live in the same universe".into()));
+                    }
+                    work_decls.insert(pi.name, ind_info(spec, &pi, Box::new([pi.name]), true, false));
                     parsed_inds.push(pi);
                     all_types.push(its);
                     nested_aux.push(aux);
@@ -365,6 +389,10 @@ pub fn check_inductive_block(
             {
                 return Err(KernelError::InvalidInductive("ctor return type does not match inductive".into()));
             }
+            // As in Lean's kernel, `T` must not occur in the indices of its own constructor's result.
+            if args[spec.num_params as usize..].iter().any(|&ix| expr_mentions_any_const(tc.arena, ix, &all_names)) {
+                return Err(KernelError::NonPositiveInductive { ind: ind.name, ctor: cname });
+            }
             for _ in &fields { tc.pop_local(); }
             parsed_ctors.push(ParsedCtor {
                 name: cname, ind_idx: ti, fields, rec_fields,
@@ -376,7 +404,9 @@ pub fn check_inductive_block(
     // Subsingleton large-elimination check.
     let mut can_elim = Vec::with_capacity(parsed_inds.len());
     for (ti, ind) in parsed_inds.iter().enumerate() {
-        let allowed = if !ind.is_prop { true } else if parsed_inds.len() > 1 { false } else {
+        // Not `!is_prop`: `T.{u} : Sort u` is a proposition for u = 0, and then its recursor must
+        // obey the rules for propositions.
+        let allowed = if level_is_nonzero(tc.arena, ind.res_lvl) { true } else if parsed_inds.len() > 1 { false } else {
             let cs: Vec<&ParsedCtor> = parsed_ctors.iter().filter(|c| c.ind_idx == ti).collect();
             if cs.is_empty() { true } else if cs.len() == 1 {
                 let c0 = cs[0];

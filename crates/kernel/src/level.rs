@@ -16,7 +16,8 @@ impl Arena {
     pub fn lvl_succ(&mut self, l: LevelId) -> LevelId { self.intern_level_raw(LevelData::Succ(l)) }
 
     pub fn lvl_max(&mut self, a: LevelId, b: LevelId) -> LevelId {
-        if a == b || b == Self::LEVEL_ZERO { return a; }
+        // Once a limit is reached the declaration is rejected anyway: do not build larger levels.
+        if a == b || b == Self::LEVEL_ZERO || self.halted().is_some() { return a; }
         if a == Self::LEVEL_ZERO { return b; }
         match (self.get_level(a).clone(), self.get_level(b).clone()) {
             (LevelData::Succ(a1), LevelData::Succ(b1)) => { let m = self.lvl_max(a1, b1); return self.lvl_succ(m); }
@@ -29,6 +30,7 @@ impl Arena {
     }
 
     pub fn lvl_imax(&mut self, a: LevelId, b: LevelId) -> LevelId {
+        if self.halted().is_some() { return a; }
         if level_is_zero(self, b) { return Self::LEVEL_ZERO; }
         if level_is_nonzero(self, b) { return self.lvl_max(a, b); }
         if a == Self::LEVEL_ZERO || a == b { return b; }
@@ -128,6 +130,7 @@ fn push_atom(out: &mut Vec<(Option<NameId>, u32)>, base: Option<NameId>, off: u3
 /// Semantic universe inequality `a <= b` under all assignments of universe parameters to naturals.
 pub fn level_leq(arena: &mut Arena, a: LevelId, b: LevelId) -> bool {
     if a == b || level_is_zero(arena, a) { return true; }
+    if !arena.tick(1) { return false; }
     if level_is_zero(arena, b) { return false; }
     if let Some(p) = find_imax_split_param(arena, a).or_else(|| find_imax_split_param(arena, b)) {
         let z = Arena::LEVEL_ZERO;

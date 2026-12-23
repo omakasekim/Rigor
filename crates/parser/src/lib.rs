@@ -18,7 +18,8 @@ mod ndjson;
 pub mod pretty;
 
 pub use audit::{
-    audit_environment, check_axiom_policy, check_decl_policy, inspect_decl, is_sorry_axiom,
+    audit_environment, check_axiom_policy, check_decl_policy, inspect_decl,
+    is_genuine_standard_axiom, is_sorry_axiom,
     is_standard_axiom, is_trust_extending_axiom, list_decls, lookup_name, reverse_dependents,
     shortest_dependency_path, AuditReport, AxiomPolicy, AxiomUsage, DeclInspection, DeclKind,
     PolicyViolation, STANDARD_AXIOMS, TRUST_EXTENDING_AXIOMS,
@@ -265,7 +266,7 @@ impl StreamParser {
                 if let Some(limit) = trace_limit_ms() {
                     let is_decl = !trimmed.starts_with("{\"i");
                     if is_decl {
-                        eprintln!("RIGOR_DECL line={line_no} {}", &trimmed[..trimmed.len().min(160)]);
+                        eprintln!("RIGOR_DECL line={line_no} {}", trimmed.chars().take(160).collect::<String>());
                     }
                     let t = std::time::Instant::now();
                     self.parse_ndjson_line(line_no, trimmed, env)?;
@@ -281,6 +282,9 @@ impl StreamParser {
                 }
             } else {
                 self.parse_line(line_no, trimmed, env)?;
+            }
+            if let Some(why) = env.arena.halted() {
+                return Err(ParseError::LimitExceeded { line: line_no, message: why.into() });
             }
         }
 
@@ -847,6 +851,9 @@ pub(crate) fn set_slot<T: Copy>(
             });
         }
         table.resize(id + 1, None);
+    }
+    if table[id].is_some() {
+        return Err(syntax(line, &format!("table id {id} is defined twice")));
     }
     table[id] = Some(val);
     Ok(())

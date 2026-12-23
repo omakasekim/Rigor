@@ -3,7 +3,7 @@
 use crate::arena::{Arena, ExprData, ExprId, FVarId, LevelId, NameId};
 use crate::error::KernelError;
 use crate::hash::{FxHashMap, FxHashSet};
-use crate::level::{level_check_params, level_instantiate};
+use crate::level::{level_check_params, level_eq, level_instantiate};
 
 const LAZY_CACHE_THRESHOLD: u32 = 12;
 
@@ -15,8 +15,7 @@ pub fn instantiate1(arena: &mut Arena, e: ExprId, val: ExprId) -> ExprId {
 /// Simultaneous spine-order substitution: `args[0]` replaces `BVar(n-1)`, `args[n-1]` replaces `BVar(0)`.
 pub fn instantiate_rev(arena: &mut Arena, e: ExprId, args: &[ExprId]) -> ExprId {
     if args.is_empty() || arena.get_expr_meta(e).is_closed() { return e; }
-    let (mut cache, mut steps) = (None, 0u32);
-    map_children(arena, e, 0, &mut steps, &mut cache, &mut |a, node, off| {
+    map_expr(arena, e, |a, node, off| {
         if a.get_expr_meta(node).loose_bvar_range <= off { return Some(node); }
         if let ExprData::BVar(idx) = *a.get_expr(node) {
             let n = args.len() as u32;
@@ -29,8 +28,8 @@ pub fn instantiate_rev(arena: &mut Arena, e: ExprId, args: &[ExprId]) -> ExprId 
 /// Abstract free variables `fvars` (outermost to innermost) into `BVar(n-1 ..= 0)`.
 pub fn abstract_fvars(arena: &mut Arena, e: ExprId, fvars: &[FVarId]) -> ExprId {
     if fvars.is_empty() || !arena.get_expr_meta(e).has_fvar() { return e; }
-    let (mut cache, mut steps, n) = (None, 0u32, fvars.len());
-    map_children(arena, e, 0, &mut steps, &mut cache, &mut |a, node, off| {
+    let n = fvars.len();
+    map_expr(arena, e, |a, node, off| {
         if !a.get_expr_meta(node).has_fvar() { return Some(node); }
         if let ExprData::FVar(fv) = *a.get_expr(node) {
             return Some(match fvars.iter().rposition(|&x| x == fv) {
@@ -45,8 +44,7 @@ pub fn abstract_fvars(arena: &mut Arena, e: ExprId, fvars: &[FVarId]) -> ExprId 
 /// Instantiate universe level parameters `params -> args` throughout an expression DAG.
 pub fn instantiate_level_params(arena: &mut Arena, e: ExprId, params: &[NameId], args: &[LevelId]) -> ExprId {
     if params.is_empty() || !arena.get_expr_meta(e).has_level_param() { return e; }
-    let (mut cache, mut steps) = (None, 0u32);
-    map_children(arena, e, 0, &mut steps, &mut cache, &mut |a, node, _off| {
+    map_expr(arena, e, |a, node, _off| {
         if !a.get_expr_meta(node).has_level_param() { return Some(node); }
         match a.get_expr(node) {
             ExprData::Sort(l) => {
@@ -77,6 +75,15 @@ pub fn instantiate_level_params(arena: &mut Arena, e: ExprId, params: &[NameId],
             _ => None,
         }
     })
+}
+
+/// Rebuild `e` bottom-up, replacing the nodes for which `leaf` returns something. Recursion is
+/// bounded by the height of `e`, which the arena limits.
+fn map_expr(arena: &mut Arena, e: ExprId, mut leaf: impl FnMut(&mut Arena, ExprId, u32) -> Option<ExprId>) -> ExprId {
+    let (mut cache, mut steps) = (None, 0u32);
+    let res = map_children(arena, e, 0, &mut steps, &mut cache, &mut leaf);
+    arena.tick(steps as u64);
+    res
 }
 
 fn map_children<F>(
@@ -134,8 +141,7 @@ where
 
 /// Replace every occurrence of the closed term `from` by `to` (nested inductive lowering).
 pub(crate) fn replace_expr(arena: &mut Arena, e: ExprId, from: ExprId, to: ExprId) -> ExprId {
-    let (mut cache, mut steps) = (None, 0u32);
-    map_children(arena, e, 0, &mut steps, &mut cache, &mut |_, node, _| (node == from).then_some(to))
+    map_expr(arena, e, |_, node, _| (node == from).then_some(to))
 }
 
 /// Whether `hit` holds for some subexpression of `e` (each shared node visited once); subtrees for
@@ -180,4 +186,26 @@ pub fn expr_check_level_params(arena: &Arena, e: ExprId, allowed: &[NameId]) -> 
         err.is_some()
     });
     err.map_or(Ok(()), Err)
+}
+
+/// Equality up to binder names and binder annotations, which carry no meaning.
+pub(crate) fn alpha_eq(arena: &mut Arena, a: ExprId, b: ExprId) -> bool {
+    let (mut seen, mut stack) = (FxHashSet::default(), vec![(a, b)]);
+    while let Some((a, b)) = stack.pop() {
+        if a == b || !seen.insert((a, b)) { continue; }
+        match (*arena.get_expr(a), *arena.get_expr(b)) {
+            (ExprData::App(f, x), ExprData::App(g, y)) => stack.extend([(f, g), (x, y)]),
+            (ExprData::Lam { ty: t, body: x, .. }, ExprData::Lam { ty: u, body: y, .. })
+            | (ExprData::Pi { ty: t, body: x, .. }, ExprData::Pi { ty: u, body: y, .. }) => stack.extend([(t, u), (x, y)]),
+            (ExprData::Let { ty: t, val: v, body: x }, ExprData::Let { ty: u, val: w, body: y }) => stack.extend([(t, u), (v, w), (x, y)]),
+            (ExprData::Proj { struct_name: s, idx: i, expr: x }, ExprData::Proj { struct_name: t, idx: j, expr: y }) if s == t && i == j => stack.push((x, y)),
+            (ExprData::Sort(u), ExprData::Sort(v)) => if !level_eq(arena, u, v) { return false; },
+            (ExprData::Const(m, us), ExprData::Const(n, vs)) if m == n => {
+                let (us, vs): (Box<[LevelId]>, Box<[LevelId]>) = (arena.get_level_list(us).into(), arena.get_level_list(vs).into());
+                if us.len() != vs.len() || !us.iter().zip(vs.iter()).all(|(&u, &v)| level_eq(arena, u, v)) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    true
 }

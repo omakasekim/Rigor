@@ -61,6 +61,21 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
+    /// Count one more level of recursion. Every successful `enter` is paired with a `leave`.
+    #[inline]
+    pub(crate) fn enter(&mut self) -> Result<(), KernelError> {
+        if self.arena.depth >= self.arena.limits.max_depth { self.arena.halt("recursion too deep"); }
+        self.arena.tick(1);
+        self.alive()?;
+        self.arena.depth += 1;
+        Ok(())
+    }
+    #[inline]
+    pub(crate) fn leave(&mut self) { self.arena.depth -= 1; }
+    /// Fails once a resource limit has been reached: from then on no answer is trustworthy.
+    #[inline]
+    pub(crate) fn alive(&self) -> Result<(), KernelError> { self.arena.halted().map_or(Ok(()), |why| Err(KernelError::ResourceLimit(why))) }
+
     pub(crate) fn fresh_fvar(&mut self) -> FVarId {
         let id = FVarId(self.next_fvar);
         self.next_fvar = self.next_fvar.checked_add(1).expect("FVarId overflow");
@@ -98,10 +113,8 @@ impl<'a> TypeChecker<'a> {
                 return Ok(self.arena.sort(next));
             }
             ExprData::Lit(lid) => {
-                let is_nat = matches!(self.arena.get_lit(lid), crate::arena::Literal::Nat(_));
-                let n = self.arena.name_from_path(if is_nat { "Nat" } else { "String" });
-                if !self.decls.contains_key(&n) { return Err(KernelError::UnknownConstant(n)); }
-                return Ok(self.arena.const_(n, []));
+                let ty = literal_type(self.arena, lid)?;
+                return Ok(self.arena.const_path(ty, []));
             }
             _ => {}
         }
@@ -113,7 +126,10 @@ impl<'a> TypeChecker<'a> {
                 return Ok(ty);
             }
         }
-        let ty = self.infer_type_core(e)?;
+        self.enter()?;
+        let ty = self.infer_type_core(e);
+        self.leave();
+        let ty = ty?;
         if self.infer_only { self.infer_only_cache.insert(e, ty); } else { self.infer_cache.insert(e, ty); }
         Ok(ty)
     }
@@ -179,10 +195,8 @@ impl<'a> TypeChecker<'a> {
             ExprData::Lam { .. } => self.infer_lam_telescope(e),
             ExprData::Let { .. } => self.infer_let_telescope(e),
             ExprData::Lit(lid) => {
-                let is_nat = matches!(self.arena.get_lit(*lid), crate::arena::Literal::Nat(_));
-                let n = self.arena.name_from_path(if is_nat { "Nat" } else { "String" });
-                if !self.decls.contains_key(&n) { return Err(KernelError::UnknownConstant(n)); }
-                Ok(self.arena.const_(n, []))
+                let ty = literal_type(self.arena, *lid)?;
+                Ok(self.arena.const_path(ty, []))
             }
             ExprData::Proj { struct_name, idx, expr } => {
                 let (s, i, x) = (*struct_name, *idx, *expr);
@@ -237,6 +251,12 @@ impl<'a> TypeChecker<'a> {
 
     /// Check that `decl` is completely well-formed and well-typed in the current environment.
     pub fn check_decl(&mut self, decl: &Declaration) -> Result<(), KernelError> {
+        let res = self.check_decl_core(decl);
+        self.alive()?; // some callers turn an error into "not equal", so look at the arena itself
+        res
+    }
+
+    fn check_decl_core(&mut self, decl: &Declaration) -> Result<(), KernelError> {
         let params = decl.level_params();
         check_unique_params(params)?;
         let ty = decl.ty();
@@ -388,6 +408,15 @@ impl<'a> TypeChecker<'a> {
         }
         Ok(res)
     }
+}
+
+/// `"Nat"` or `"String"`, provided literals of that type are justified in this environment.
+pub(crate) fn literal_type(arena: &Arena, l: crate::arena::LitId) -> Result<&'static str, KernelError> {
+    let (ty, ok) = match arena.get_lit(l) {
+        crate::arena::Literal::Nat(_) => ("Nat", arena.builtins.nat),
+        crate::arena::Literal::Str(_) => ("String", arena.builtins.str_head.is_some()),
+    };
+    if ok { Ok(ty) } else { Err(KernelError::UnsupportedLiteral(ty)) }
 }
 
 pub(crate) fn check_unique_params(params: &[NameId]) -> Result<(), KernelError> {

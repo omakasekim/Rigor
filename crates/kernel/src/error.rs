@@ -20,6 +20,12 @@ pub enum KernelError {
     InvalidInductive(String),
     NonPositiveInductive { ind: NameId, ctor: NameId },
     UniverseTooSmall { ind: NameId, ctor: NameId },
+    /// The export claims a recursor or quotient constant that differs from the kernel's own.
+    ClaimMismatch(NameId),
+    /// `Nat` or `String` literals are used, but these are not (or not yet) Lean's types.
+    UnsupportedLiteral(&'static str),
+    /// The declaration was not checked to the end. This is a rejection, not a refutation.
+    ResourceLimit(&'static str),
     InvalidProjection { struct_name: NameId, idx: u32, reason: &'static str },
 }
 

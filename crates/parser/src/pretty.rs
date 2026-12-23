@@ -46,11 +46,26 @@ pub fn format_name(arena: &Arena, mut id: NameId) -> String {
             out.push('.');
         }
         match seg {
+            // As Lean does: `«a.b»` is one component, not `a.b`. Otherwise an axiom could print
+            // (and pass an allowlist) under the name of another one.
+            Seg::Str(s) if needs_quotes(s) => {
+                out.push('«');
+                out.extend(s.chars().flat_map(|c| if matches!(c, '«' | '»') || c.is_control() { c.escape_unicode().collect::<Vec<_>>() } else { vec![c] }));
+                out.push('»');
+            }
             Seg::Str(s) => out.push_str(s),
             Seg::Num(n) => out.push_str(&n.to_string()),
         }
     }
     out
+}
+
+fn needs_quotes(s: &str) -> bool {
+    s.is_empty()
+        || s.contains(['.', '«', '»'])
+        || s.chars().any(char::is_control)
+        || s.bytes().all(|b| b.is_ascii_digit())
+        || s == "[anonymous]"
 }
 
 /// Convert an arbitrary-precision kernel [`Nat`] to a decimal string.
@@ -489,6 +504,14 @@ pub fn format_kernel_error(arena: &Arena, err: &KernelError) -> String {
             format_name(arena, *ind),
             format_name(arena, *ctor)
         ),
+        KernelError::ClaimMismatch(n) => format!(
+            "the export describes '{}' differently from the constant the kernel generates",
+            format_name(arena, *n)
+        ),
+        KernelError::UnsupportedLiteral(ty) => format!(
+            "{ty} literal used although '{ty}' and the functions its literals stand for are not declared as in Lean"
+        ),
+        KernelError::ResourceLimit(why) => format!("not checked, resource limit reached: {why}"),
         KernelError::InvalidProjection {
             struct_name,
             idx,

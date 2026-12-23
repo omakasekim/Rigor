@@ -23,6 +23,9 @@ impl Nat {
         (self.0.len() <= 2).then(|| self.0.iter().rev().fold(0u128, |acc, &l| acc << 64 | l as u128))
     }
     pub fn to_u64(&self) -> Option<u64> { (self.0.len() <= 1).then(|| self.0.first().copied().unwrap_or(0)) }
+    pub fn to_le_bytes(&self) -> Vec<u8> { self.0.iter().flat_map(|l| l.to_le_bytes()).collect() }
+    /// Length in 64-bit limbs.
+    pub fn limbs(&self) -> u64 { self.0.len() as u64 }
     pub fn is_zero(&self) -> bool { self.0.is_empty() }
     pub fn bits(&self) -> u64 { self.0.last().map_or(0, |&h| (self.0.len() as u64 - 1) * 64 + (64 - h.leading_zeros() as u64)) }
     fn bit(&self, i: u64) -> bool { self.0.get((i / 64) as usize).is_some_and(|w| (w >> (i % 64)) & 1 == 1) }
@@ -75,9 +78,10 @@ impl Nat {
         if let (Some(a), Some(b)) = (self.to_u128(), d.to_u128()) {
             return Some((Nat::from_u128(a / b), Nat::from_u128(a % b)));
         }
-        // binary long division
-        let (mut q, mut r) = (vec![0u64; self.0.len()], Nat::zero());
-        for i in (0..self.bits()).rev() {
+        // binary long division, starting with the leading bits that are below `d`
+        let low = self.bits() - (d.bits() - 1);
+        let (mut q, mut r) = (vec![0u64; self.0.len()], self.shr(low));
+        for i in (0..low).rev() {
             r = r.shl(1);
             if self.bit(i) { r = r.add(&Nat::from_u128(1)); }
             if r.cmp(d) != Ordering::Less {
@@ -100,6 +104,8 @@ impl Nat {
 
     /// `None` when the result would exceed [`MAX_BITS`].
     pub fn pow(&self, e: &Nat) -> Option<Nat> {
+        // 0 and 1 have small powers however large the exponent is
+        if self.bits() <= 1 { return Some(if e.is_zero() { Nat::from_u128(1) } else { self.clone() }); }
         let mut e = e.to_u64()?;
         if e == 0 { return Some(Nat::from_u128(1)); }
         if self.bits().saturating_mul(e) > MAX_BITS + 64 { return None; }

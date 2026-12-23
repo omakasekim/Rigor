@@ -49,8 +49,34 @@ const AUDIT_FIXTURE: &str = "\
 #IND 2 4 9 1 5 15 6
 #QUOT
 -- Axioms:
--- propext : Prop
-#AX 7 0
+-- inductive Iff (a b : Prop) : Prop | intro : (a → b) → (b → a) → Iff a b
+19 #NS 0 Iff
+20 #NS 19 intro
+50 #EC 19
+51 #EP #BD 0 0 0
+52 #EP #BD 0 0 51
+53 #EV 2
+54 #EV 3
+55 #EP #BD 0 4 4
+56 #EP #BD 0 4 54
+57 #EA 50 54
+58 #EA 57 53
+59 #EP #BD 0 56 58
+60 #EP #BD 0 55 59
+61 #EP #BD 0 0 60
+62 #EP #BD 0 0 61
+#IND 2 19 52 1 20 62
+-- propext : ∀ {a b : Prop}, Iff a b → a = b
+63 #EA 50 4
+64 #EA 63 3
+65 #EC 4 1
+66 #EA 65 0
+67 #EA 66 53
+68 #EA 67 4
+69 #EP #BD 0 64 68
+70 #EP #BI 0 0 69
+71 #EP #BI 0 0 70
+#AX 7 71
 -- sorryAx.{u} : (α : Sort u) -> α
 16 #EP #BD 0 2 3
 #AX 8 16 6

@@ -3,11 +3,11 @@
 use std::borrow::Cow;
 
 use rigor_kernel::{
-    BinderInfo, Declaration, Environment, InductiveSpec, InductiveTypeSpec, NameId,
-    ReducibilityHint,
+    BinderInfo, Declaration, Environment, InductiveSpec, InductiveTypeSpec, KernelError, NameId,
+    RecursorRule, ReducibilityHint,
 };
 
-use crate::{set_slot, syntax, ParseError, ParseStats, StreamParser};
+use crate::{set_slot, syntax, ParseError, StreamParser};
 
 #[derive(Debug)]
 enum JVal<'a> {
@@ -254,6 +254,13 @@ impl<'a> JsonCursor<'a> {
                 Some(&b'}') => {
                     self.i += 1;
                     self.depth -= 1;
+                    // A second value for a key would be ignored, so the line would say something
+                    // that nobody checks.
+                    let mut keys: Vec<&str> = out.iter().map(|(k, _): &(Cow<'a, str>, JVal<'a>)| k.as_ref()).collect();
+                    keys.sort_unstable();
+                    if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+                        return Err(syntax(self.line, &format!("duplicate JSON key '{}'", w[0])));
+                    }
                     return Ok(JVal::Obj(out));
                 }
                 _ => return Err(syntax(self.line, "expected ',' or '}' in JSON object")),
@@ -330,6 +337,11 @@ fn parse_ndjson_hints(line: usize, v: &JVal<'_>) -> Result<ReducibilityHint, Par
     }
 }
 
+/// The `isUnsafe` flag; a value that is not a boolean is an error, not a "no".
+fn is_unsafe(line: usize, o: &JVal<'_>) -> Result<bool, ParseError> {
+    o.field("isUnsafe").map_or(Ok(false), |v| v.as_bool(line, "isUnsafe"))
+}
+
 impl StreamParser {
     pub(crate) fn parse_ndjson_line(
         &mut self,
@@ -343,7 +355,13 @@ impl StreamParser {
         if cur.i != cur.b.len() {
             return Err(syntax(line, "unexpected trailing characters after JSON object"));
         }
-        let _ = root.as_obj(line, "root")?;
+        // One record per line: a definition of a table entry (its id and its content), or a single
+        // declaration. Anything beside it would go unchecked.
+        let keys = root.as_obj(line, "root")?.len();
+        let expected = if ["in", "il", "ie"].iter().any(|k| root.field(k).is_some()) { 2 } else { 1 };
+        if keys != expected {
+            return Err(syntax(line, "a line must hold exactly one record"));
+        }
 
         if let Some(meta) = root.field("meta") {
             if let Some(fmt) = meta.field("format") {
@@ -464,7 +482,7 @@ impl StreamParser {
 
         // Declarations
         if let Some(o) = root.field("axiom") {
-            if o.field("isUnsafe").and_then(|v| v.as_bool(line, "isUnsafe").ok()).unwrap_or(false) {
+            if is_unsafe(line, o)? {
                 return Err(syntax(line, "unsafe axiom rejected by Rigor kernel"));
             }
             let name = self.get_name(line, o.req(line, "name")?.as_usize(line, "axiom.name")?)?;
@@ -474,8 +492,9 @@ impl StreamParser {
                 .map_err(|err| ParseError::Kernel { line, err })?;
             self.stats.axioms += 1;
         } else if let Some(o) = root.field("def") {
-            if o.field("safety").and_then(|v| v.as_str(line, "safety").ok()) == Some("unsafe") {
-                return Err(syntax(line, "unsafe def rejected by Rigor kernel"));
+            match o.field("safety").map(|v| v.as_str(line, "safety")).transpose()? {
+                None | Some("safe") => {}
+                Some(other) => return Err(syntax(line, &format!("{other} def is not checked by Rigor: only safe definitions are"))),
             }
             let name = self.get_name(line, o.req(line, "name")?.as_usize(line, "def.name")?)?;
             let ty = self.get_expr(line, o.req(line, "type")?.as_usize(line, "def.type")?)?;
@@ -494,7 +513,7 @@ impl StreamParser {
                 .map_err(|err| ParseError::Kernel { line, err })?;
             self.stats.theorems += 1;
         } else if let Some(o) = root.field("opaque") {
-            if o.field("isUnsafe").and_then(|v| v.as_bool(line, "isUnsafe").ok()).unwrap_or(false) {
+            if is_unsafe(line, o)? {
                 return Err(syntax(line, "unsafe opaque rejected by Rigor kernel"));
             }
             let name = self.get_name(line, o.req(line, "name")?.as_usize(line, "opaque.name")?)?;
@@ -504,8 +523,14 @@ impl StreamParser {
             env.add_decl(Declaration::Opaque { name, level_params, ty, val })
                 .map_err(|err| ParseError::Kernel { line, err })?;
             self.stats.opaques += 1;
-        } else if root.field("quot").is_some() {
+        } else if let Some(o) = root.field("quot") {
             env.add_quot().map_err(|err| ParseError::Kernel { line, err })?;
+            if let Some(n) = o.field("name") {
+                let name = self.get_name(line, n.as_usize(line, "quot.name")?)?;
+                let ty = self.get_expr(line, o.req(line, "type")?.as_usize(line, "quot.type")?)?;
+                let level_params = self.ndjson_names(line, o.req(line, "levelParams")?)?;
+                env.check_claim(name, &level_params, ty, None).map_err(|err| ParseError::Kernel { line, err })?;
+            }
             self.stats.quots += 1;
         } else if let Some(o) = root.field("inductive") {
             let types_arr = o.req(line, "types")?.as_arr(line, "inductive.types")?;
@@ -518,7 +543,7 @@ impl StreamParser {
             let num_params = first.req(line, "numParams")?.as_u32(line, "inductive.numParams")?;
             let mut parsed_ctors: Vec<(NameId, NameId, u32, rigor_kernel::ExprId)> = Vec::with_capacity(ctors_arr.len());
             for c in ctors_arr {
-                if c.field("isUnsafe").and_then(|v| v.as_bool(line, "isUnsafe").ok()).unwrap_or(false) {
+                if is_unsafe(line, c)? {
                     return Err(syntax(line, "unsafe constructor rejected by Rigor kernel"));
                 }
                 let cname = self.get_name(line, c.req(line, "name")?.as_usize(line, "ctor.name")?)?;
@@ -530,7 +555,7 @@ impl StreamParser {
             let mut type_specs = Vec::with_capacity(types_arr.len());
             let mut type_names = Vec::with_capacity(types_arr.len());
             for t in types_arr {
-                if t.field("isUnsafe").and_then(|v| v.as_bool(line, "isUnsafe").ok()).unwrap_or(false) {
+                if is_unsafe(line, t)? {
                     return Err(syntax(line, "unsafe inductive rejected by Rigor kernel"));
                 }
                 let t_params = self.ndjson_names(line, t.req(line, "levelParams")?)?;
@@ -553,7 +578,12 @@ impl StreamParser {
                 if mine.windows(2).any(|w| w[0].0 == w[1].0) {
                     return Err(syntax(line, "duplicate constructor index (cidx) in inductive block"));
                 }
-                let ctors = mine.into_iter().map(|(_, cn, cty)| (cn, cty)).collect();
+                let ctors: Vec<(NameId, rigor_kernel::ExprId)> = mine.into_iter().map(|(_, cn, cty)| (cn, cty)).collect();
+                if let Some(listed) = t.field("ctors") {
+                    if self.ndjson_names(line, listed)?.iter().ne(ctors.iter().map(|(cn, _)| cn)) {
+                        return Err(syntax(line, "the constructors listed for a type are not the ones given"));
+                    }
+                }
                 type_specs.push(InductiveTypeSpec { name, ty, ctors });
             }
             if parsed_ctors.iter().any(|(_, ind, _, _)| !type_names.contains(ind)) {
@@ -565,10 +595,59 @@ impl StreamParser {
                 types: type_specs,
             })
             .map_err(|err| ParseError::Kernel { line, err })?;
+            self.check_inductive_claims(line, o, &type_names, env)?;
             self.stats.inductives += 1;
         } else {
-            let _ = ParseStats::default();
             return Err(syntax(line, "unrecognized NDJSON top-level object"));
+        }
+        Ok(())
+    }
+
+    /// The export repeats what follows from the types and constructors: field counts and, above
+    /// all, the recursors. The kernel ignores them, so they must agree with what it derived.
+    fn check_inductive_claims(&self, line: usize, o: &JVal<'_>, types: &[NameId], env: &mut Environment) -> Result<(), ParseError> {
+        let kernel = |err| ParseError::Kernel { line, err };
+        let count = |v: &JVal<'_>, key: &str| v.field(key).map(|n| n.as_u32(line, key)).transpose();
+        for t in o.req(line, "types")?.as_arr(line, "types")? {
+            let name = self.get_name(line, t.req(line, "name")?.as_usize(line, "ind.name")?)?;
+            if let Some(Declaration::Inductive(i)) = env.get(name) {
+                if count(t, "numIndices")?.is_some_and(|n| n != i.num_indices) { return Err(kernel(KernelError::ClaimMismatch(name))); }
+            }
+        }
+        for c in o.req(line, "ctors")?.as_arr(line, "ctors")? {
+            let name = self.get_name(line, c.req(line, "name")?.as_usize(line, "ctor.name")?)?;
+            if let Some(Declaration::Constructor(i)) = env.get(name) {
+                if count(c, "numFields")?.is_some_and(|n| n != i.num_fields) || count(c, "numParams")?.is_some_and(|n| n != i.num_params) {
+                    return Err(kernel(KernelError::ClaimMismatch(name)));
+                }
+            }
+        }
+        let Some(recs) = o.field("recs") else { return Ok(()) };
+        for r in recs.as_arr(line, "recs")? {
+            if is_unsafe(line, r)? { return Err(syntax(line, "unsafe recursor rejected by Rigor kernel")); }
+            let name = self.get_name(line, r.req(line, "name")?.as_usize(line, "rec.name")?)?;
+            let ty = self.get_expr(line, r.req(line, "type")?.as_usize(line, "rec.type")?)?;
+            let level_params = self.ndjson_names(line, r.req(line, "levelParams")?)?;
+            let k = r.req(line, "k")?.as_bool(line, "rec.k")?;
+            let mut rules = Vec::new();
+            for rule in r.req(line, "rules")?.as_arr(line, "rec.rules")? {
+                rules.push(RecursorRule {
+                    ctor_name: self.get_name(line, rule.req(line, "ctor")?.as_usize(line, "rule.ctor")?)?,
+                    num_fields: rule.req(line, "nfields")?.as_u32(line, "rule.nfields")?,
+                    rhs: self.get_expr(line, rule.req(line, "rhs")?.as_usize(line, "rule.rhs")?)?,
+                });
+            }
+            let mismatch = match env.get(name) {
+                Some(Declaration::Recursor(own)) => {
+                    !own.all.iter().any(|n| types.contains(n))
+                        || [("numParams", own.num_params), ("numIndices", own.num_indices), ("numMotives", own.num_motives), ("numMinors", own.num_minors)]
+                            .into_iter()
+                            .try_fold(false, |bad, (key, n)| Ok::<_, ParseError>(bad || count(r, key)?.is_some_and(|c| c != n)))?
+                }
+                _ => true,
+            };
+            if mismatch { return Err(kernel(KernelError::ClaimMismatch(name))); }
+            env.check_claim(name, &level_params, ty, Some((k, &rules))).map_err(kernel)?;
         }
         Ok(())
     }

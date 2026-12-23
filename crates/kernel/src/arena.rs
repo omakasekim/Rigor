@@ -36,6 +36,8 @@ pub enum LevelData {
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct LevelMeta {
     pub has_param: bool,
+    /// Number of nodes of the level written out as a tree (saturating).
+    pub size: u32,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -73,6 +75,8 @@ pub const FLAG_HAS_LEVEL_PARAM: u8 = 1 << 1;
 pub struct ExprMeta {
     pub loose_bvar_range: u32,
     pub flags: u8,
+    /// Height of the term as a tree (saturating); see [`Limits::max_height`].
+    pub height: u16,
 }
 
 impl ExprMeta {
@@ -82,6 +86,32 @@ impl ExprMeta {
     pub fn has_level_param(self) -> bool { (self.flags & FLAG_HAS_LEVEL_PARAM) != 0 }
     #[inline]
     pub fn is_closed(self) -> bool { self.loose_bvar_range == 0 }
+}
+
+/// Resource limits. Reaching one ends the check of the current declaration with
+/// [`crate::KernelError::ResourceLimit`]; it never turns into an acceptance.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Limits {
+    /// Reduction, conversion and inference steps per declaration.
+    pub max_steps: u64,
+    /// Nesting of the mutually recursive checker functions.
+    pub max_depth: u32,
+    /// Height of a term.
+    pub max_height: u16,
+    /// Size of a universe level.
+    pub max_level_size: u32,
+}
+
+impl Default for Limits {
+    /// The native values assume checker threads with at least 1 GiB of stack (as
+    /// `Environment::check_deferred` and the command line use); a browser gives WebAssembly about 1 MiB.
+    fn default() -> Self {
+        if cfg!(target_arch = "wasm32") {
+            Limits { max_steps: 1_000_000_000, max_depth: 1_000, max_height: 2_000, max_level_size: 500 }
+        } else {
+            Limits { max_steps: 4_000_000_000, max_depth: 100_000, max_height: 60_000, max_level_size: 10_000 }
+        }
+    }
 }
 
 /// One hash-consed table (names, levels, level lists or literals) of one arena tier: ids below
@@ -98,6 +128,7 @@ impl<T: core::hash::Hash + Eq + Clone> Table<T> {
     fn len(&self) -> u32 { self.base + self.items.len() as u32 }
     fn push(&mut self, d: T) -> u32 {
         let id = self.len();
+        assert!(id < u32::MAX - 1, "arena table full");
         self.items.push(d.clone());
         self.map.insert(d, id);
         id
@@ -125,6 +156,13 @@ pub struct Arena {
     expr_table: Vec<u32>,
     expr_table_len: usize,
     bvar_cache: [u32; 32],
+    pub limits: Limits,
+    steps_left: u64,
+    pub(crate) depth: u32,
+    /// Set once a limit was reached, until [`Arena::reset_limits`].
+    halted: Option<&'static str>,
+    /// What the kernel knows about the declared `Nat` and `String` (see `builtins.rs`).
+    pub(crate) builtins: crate::builtins::Builtins,
 }
 
 impl Default for Arena {
@@ -168,6 +206,11 @@ impl Arena {
             expr_table: Vec::new(),
             expr_table_len: 0,
             bvar_cache: [u32::MAX; 32],
+            limits: p.map_or_else(Limits::default, |p| p.limits),
+            steps_left: p.map_or_else(Limits::default, |p| p.limits).max_steps,
+            depth: 0,
+            halted: None,
+            builtins: p.map_or_else(Default::default, |p| p.builtins),
             parent,
         }
     }
@@ -180,6 +223,28 @@ impl Arena {
         a
     }
     pub fn child(parent: Arc<Arena>) -> Self { Self::with_parent(Some(parent)) }
+
+    /// Start a new declaration with a full step budget.
+    pub fn reset_limits(&mut self) {
+        self.steps_left = self.limits.max_steps;
+        self.depth = 0;
+        self.halted = None;
+    }
+    pub(crate) fn halt(&mut self, why: &'static str) { self.halted.get_or_insert(why); }
+    /// The limit that was reached since the last [`Arena::reset_limits`], if any.
+    #[inline]
+    pub fn halted(&self) -> Option<&'static str> { self.halted }
+    /// Spend `n` steps; false when a limit has been reached.
+    #[inline]
+    pub(crate) fn tick(&mut self, n: u64) -> bool {
+        match self.steps_left.checked_sub(n) {
+            Some(left) => self.steps_left = left,
+            None => self.halt("too many steps"),
+        }
+        self.halted.is_none()
+    }
+    /// Steps spent since the last reset.
+    pub fn steps_used(&self) -> u64 { self.limits.max_steps - self.steps_left }
 
     #[inline]
     pub fn name_len(&self) -> u32 { self.names.len() }
@@ -205,18 +270,28 @@ impl Arena {
         }
         cur
     }
+    /// The dotted name `path`, if it occurs in this arena.
+    pub fn find_name(&self, path: &str) -> Option<NameId> {
+        path.split('.').try_fold(Self::ANONYMOUS, |p, seg| tier_lookup!(self, names, &NameData::Str(p, seg.into())).map(NameId))
+    }
+    /// The function string literals expand to, once it has been recognised.
+    pub fn string_literal_head(&self) -> Option<&'static str> { self.builtins.str_head }
     #[inline]
     pub fn get_name(&self, id: NameId) -> &NameData { tier_get!(self, names, id.0) }
 
     pub(crate) fn intern_level_raw(&mut self, data: LevelData) -> LevelId {
         if let Some(id) = tier_lookup!(self, levels, &data) { return LevelId(id); }
-        let has_param = match &data {
-            LevelData::Zero => false,
-            LevelData::Param(_) => true,
-            LevelData::Succ(l) => self.get_level_meta(*l).has_param,
-            LevelData::Max(a, b) | LevelData::IMax(a, b) => self.get_level_meta(*a).has_param || self.get_level_meta(*b).has_param,
+        let meta = match &data {
+            LevelData::Zero => LevelMeta { has_param: false, size: 1 },
+            LevelData::Param(_) => LevelMeta { has_param: true, size: 1 },
+            LevelData::Succ(l) => { let m = self.get_level_meta(*l); LevelMeta { size: m.size.saturating_add(1), ..m } }
+            LevelData::Max(a, b) | LevelData::IMax(a, b) => {
+                let (a, b) = (self.get_level_meta(*a), self.get_level_meta(*b));
+                LevelMeta { has_param: a.has_param || b.has_param, size: a.size.saturating_add(b.size).saturating_add(1) }
+            }
         };
-        self.level_meta.push(LevelMeta { has_param });
+        if meta.size > self.limits.max_level_size { self.halt("universe level too large"); }
+        self.level_meta.push(meta);
         LevelId(self.levels.push(data))
     }
     #[inline]
@@ -315,7 +390,9 @@ impl Arena {
         let h = Self::expr_hash(&data);
         if let Some(id) = self.lookup_expr_h(&data, h) { return id; }
         let meta = self.compute_expr_meta(&data);
+        if meta.height > self.limits.max_height { self.halt("term nested too deeply"); }
         let id = ExprId(self.expr_len());
+        assert!(id.0 < u32::MAX - 1, "expression arena full");
         self.exprs.push(data);
         self.expr_meta.push(meta);
         self.table_insert(id.0, h);
@@ -324,12 +401,12 @@ impl Arena {
     fn compute_expr_meta(&self, data: &ExprData) -> ExprMeta {
         let m = |e: ExprId| self.get_expr_meta(e);
         let lp = |l: LevelId| if self.get_level_meta(l).has_param { FLAG_HAS_LEVEL_PARAM } else { 0 };
-        let join = |a: ExprMeta, b: ExprMeta| ExprMeta { loose_bvar_range: a.loose_bvar_range.max(b.loose_bvar_range), flags: a.flags | b.flags };
+        let join = |a: ExprMeta, b: ExprMeta| ExprMeta { loose_bvar_range: a.loose_bvar_range.max(b.loose_bvar_range), flags: a.flags | b.flags, height: a.height.max(b.height).saturating_add(1) };
         // a binder's body: its bound variable is no longer loose
         let bound = |b: ExprMeta| ExprMeta { loose_bvar_range: b.loose_bvar_range.saturating_sub(1), ..b };
-        let leaf = |flags: u8| ExprMeta { loose_bvar_range: 0, flags };
+        let leaf = |flags: u8| ExprMeta { loose_bvar_range: 0, flags, height: 0 };
         match *data {
-            ExprData::BVar(idx) => ExprMeta { loose_bvar_range: idx.saturating_add(1), flags: 0 },
+            ExprData::BVar(idx) => ExprMeta { loose_bvar_range: idx.saturating_add(1), flags: 0, height: 0 },
             ExprData::FVar(_) => leaf(FLAG_HAS_FVAR),
             ExprData::Sort(l) => leaf(lp(l)),
             ExprData::Const(_, ls) => leaf(self.get_level_list(ls).iter().fold(0, |f, &l| f | lp(l))),
@@ -337,7 +414,7 @@ impl Arena {
             ExprData::Lam { ty, body, .. } | ExprData::Pi { ty, body, .. } => join(m(ty), bound(m(body))),
             ExprData::Let { ty, val, body } => join(join(m(ty), m(val)), bound(m(body))),
             ExprData::Lit(_) => leaf(0),
-            ExprData::Proj { expr, .. } => m(expr),
+            ExprData::Proj { expr, .. } => { let x = m(expr); ExprMeta { height: x.height.saturating_add(1), ..x } }
         }
     }
     #[inline]
@@ -357,7 +434,7 @@ impl Arena {
             if let Some(id) = self.lookup_bvar(idx as usize) { return id; }
             let id = ExprId(self.expr_len());
             self.exprs.push(ExprData::BVar(idx));
-            self.expr_meta.push(ExprMeta { loose_bvar_range: idx + 1, flags: 0 });
+            self.expr_meta.push(ExprMeta { loose_bvar_range: idx + 1, flags: 0, height: 0 });
             self.bvar_cache[idx as usize] = id.0;
             id
         } else {
@@ -438,6 +515,11 @@ impl Arena {
             self.expr_table = packed;
         }
     }
+    /// The current length of every table, for [`Arena::rewind`].
+    pub(crate) fn mark(&self) -> [u32; 5] {
+        [self.name_len(), self.level_len(), self.level_list_len(), self.lit_len(), self.expr_len()]
+    }
+    pub(crate) fn rewind(&mut self, [n, l, ll, lit, e]: [u32; 5]) { self.truncate_to(n, l, ll, lit, e); }
     pub fn truncate_to(&mut self, n_len: u32, l_len: u32, ll_len: u32, lit_len: u32, e_len: u32) {
         debug_assert!(self.parent.is_none());
         for id in (e_len..self.expr_len()).rev() {

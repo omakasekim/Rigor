@@ -90,11 +90,23 @@ impl<'a> TypeChecker<'a> {
         self.whnf_spine_with(e, Vec::new(), allow_delta, cheap_proj)
     }
 
+    /// [`Self::whnf_spine_core`] within the resource limits: returns the term as it is once one is reached.
+    fn whnf_spine_with(&mut self, cur: ExprId, mut spine: Vec<ExprId>, allow_delta: bool, cheap_proj: bool) -> ExprId {
+        if self.enter().is_ok() {
+            let r = self.whnf_spine_core(cur, spine, allow_delta, cheap_proj);
+            self.leave();
+            return r;
+        }
+        let mut cur = cur;
+        while let Some(arg) = spine.pop() { cur = self.arena.app(cur, arg); }
+        cur
+    }
+
     /// Unified spine abstract machine: keeps arguments on `spine` across beta, zeta,
     /// local FVar, Proj, Quot.lift, Recursor iota/K, and delta steps without interning
     /// intermediate `App` nodes into the arena.
-    fn whnf_spine_with(&mut self, mut cur: ExprId, mut spine: Vec<ExprId>, allow_delta: bool, cheap_proj: bool) -> ExprId {
-        loop {
+    fn whnf_spine_core(&mut self, mut cur: ExprId, mut spine: Vec<ExprId>, allow_delta: bool, cheap_proj: bool) -> ExprId {
+        while self.arena.tick(1) {
             match self.arena.get_expr(cur) {
                 ExprData::App(f, a) => {
                     let (f, a) = (*f, *a);
@@ -295,11 +307,12 @@ impl<'a> TypeChecker<'a> {
         let cons = self.arena.const_path("List.cons", [l0]);
         let mut list = self.arena.app(nil, char_t);
         for c in s.chars().rev() {
+            if !self.arena.tick(1) { break; }
             let code = self.arena.lit_nat(c as u128);
             let ch = self.arena.app(of_nat, code);
             list = self.arena.app_n(cons, &[char_t, ch, list]);
         }
-        let of_list = self.arena.const_path("String.ofList", []);
+        let of_list = self.arena.const_path(self.arena.builtins.str_head.unwrap_or("String.ofList"), []);
         self.arena.app(of_list, list)
     }
 
@@ -364,7 +377,6 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Lean 4 kernel `reduce_nat`: O(1) machine evaluation of `Nat` literal primitives.
     /// Does `e` mention a local without a `let` value?
     fn has_opaque_fvar(&self, e: ExprId) -> bool {
         if !self.arena.get_expr_meta(e).has_fvar() { return false; }
@@ -387,14 +399,15 @@ impl<'a> TypeChecker<'a> {
         false
     }
 
+    /// Lean 4 kernel `reduce_nat`: machine evaluation of `Nat` literal primitives.
     fn try_reduce_nat(&mut self, name: NameId, spine: &[ExprId], allow_delta: bool) -> Option<(ExprId, usize)> {
         use crate::nat::{Nat, MAX_BITS};
         let len = spine.len();
         if len == 0 { return None; }
-        // The operations Lean's kernel evaluates on literals (GMP there, `Nat` here).
-        const OPS: [&str; 16] = ["succ", "log2", "add", "sub", "mul", "pow", "div", "mod", "gcd", "beq", "ble",
-            "land", "lor", "xor", "shiftLeft", "shiftRight"];
-        let op = *OPS.iter().find(|&&o| self.name_is(name, "Nat", o))?;
+        // The operations Lean's kernel evaluates on literals (GMP there, `Nat` here), as far as
+        // their definitions in this environment were found to compute the same.
+        let op = *crate::builtins::OPS.iter().find(|&&o| self.name_is(name, "Nat", o))?;
+        if !self.arena.builtins.has(op) { return None; }
         if op == "succ" && !allow_delta { return None; }
         let as_nat = |tc: &mut Self, e: ExprId| -> Option<Nat> {
             let w = tc.whnf(e);
@@ -421,6 +434,16 @@ impl<'a> TypeChecker<'a> {
         if len < 2 { return None; }
         let a = as_nat(self, spine[len - 1])?;
         let b = as_nat(self, spine[len - 2])?;
+        // Big operands take time that the step budget must see (about 32 limb operations a step).
+        let (la, lb) = (a.limbs(), b.limbs());
+        let cost = match op {
+            "mul" => la.saturating_mul(lb),
+            "pow" if a.bits() > 1 => { let l = (a.bits().saturating_mul(b.to_u64().unwrap_or(u64::MAX)) / 64).min(MAX_BITS / 64); l.saturating_mul(l) }
+            "div" | "mod" if la > 2 || lb > 2 => (a.bits() + 1).saturating_sub(b.bits()).saturating_mul(lb),
+            "gcd" if la > 2 || lb > 2 => a.bits().max(b.bits()).saturating_mul(la.max(lb)).saturating_mul(2),
+            _ => la + lb,
+        };
+        if !self.arena.tick(cost / 32) { return None; }
         let r = match op {
             "add" => a.add(&b),
             "sub" => a.sub(&b),
@@ -480,7 +503,11 @@ impl<'a> TypeChecker<'a> {
         let key = if a.0 <= b.0 { (a, b) } else { (b, a) };
         if self.def_eq_cache.contains(&key) { return Ok(true); }
         if self.def_neq_cache.contains(&key) { return Ok(false); }
-        let eq = self.is_def_eq_core(a, b)?;
+        self.enter()?;
+        let eq = self.is_def_eq_core(a, b);
+        self.leave();
+        let eq = eq?;
+        self.alive()?; // an answer found while giving up is no answer
         if eq { self.def_eq_cache.insert(key); } else { self.def_neq_cache.insert(key); }
         Ok(eq)
     }
@@ -500,6 +527,8 @@ impl<'a> TypeChecker<'a> {
         let mut checked_proof = false;
 
         loop {
+            self.arena.tick(1);
+            self.alive()?;
             if a == b { return Ok(true); }
             match (self.arena.get_expr(a), self.arena.get_expr(b)) {
                 (ExprData::Sort(u), ExprData::Sort(v)) => {
@@ -692,6 +721,9 @@ impl<'a> TypeChecker<'a> {
         if !matches!(self.arena.get_expr(ohead), ExprData::Const(n, _) if *n == ind.name && oargs.len() == ind.num_params as usize) {
             return Ok(false);
         }
+        // Same structure is not enough: the parameters must agree as well.
+        let ctor_ty = self.infer_type_only(ctor_side)?;
+        if !self.is_def_eq(ctor_ty, other_ty_w)? { return Ok(false); }
         for fi in 0..c.num_fields {
             let rhs = self.arena.proj(ind.name, fi, other);
             if !self.is_def_eq(args[c.num_params as usize + fi as usize], rhs)? { return Ok(false); }

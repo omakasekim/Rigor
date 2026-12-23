@@ -94,7 +94,7 @@ impl Declaration {
 #[derive(Debug, Default)]
 pub struct Environment {
     pub arena: Arena,
-    decls: FxHashMap<NameId, Declaration>,
+    pub(crate) decls: FxHashMap<NameId, Declaration>,
     /// Deferred checking (see [`Environment::set_deferred_checking`]): admitted but not yet
     /// type-checked axioms, definitions, theorems and opaques, in admission order.
     defer: bool,
@@ -131,46 +131,101 @@ impl Environment {
         if let Declaration::Definition { val, hint: hint @ ReducibilityHint::Regular(0), .. } = &mut decl {
             *hint = ReducibilityHint::Regular(self.compute_height(*val));
         }
-        if self.defer && matches!(decl, Declaration::Axiom { .. } | Declaration::Definition { .. } | Declaration::Theorem { .. } | Declaration::Opaque { .. }) {
+        // The other kinds come from `add_inductive` and `add_quot`, which build them; a recursor or
+        // constructor handed in ready-made could have any rules.
+        let (ty, val) = match &decl {
+            Declaration::Axiom { ty, .. } => (*ty, None),
+            Declaration::Definition { ty, val, .. } | Declaration::Theorem { ty, val, .. } | Declaration::Opaque { ty, val, .. } => (*ty, Some(*val)),
+            _ => return Err(KernelError::InvalidInductive("only the kernel can add inductive types and quotients".into())),
+        };
+        self.require_shallow([ty].into_iter().chain(val))?;
+        if self.defer {
             // Admit now, type-check later in `check_deferred`. Requiring every referenced constant
             // to exist already rules out self-reference and forward references, so the later
             // check sees exactly the environment a sequential check would have seen.
-            let (ty, val) = match &decl {
-                Declaration::Axiom { ty, .. } => (*ty, None),
-                Declaration::Definition { ty, val, .. } | Declaration::Theorem { ty, val, .. } | Declaration::Opaque { ty, val, .. } => (*ty, Some(*val)),
-                _ => unreachable!(),
-            };
             self.require_known_consts(ty)?;
             if let Some(v) = val { self.require_known_consts(v)?; }
             self.decls.insert(name, decl);
             self.deferred.push(name);
-            return Ok(());
+        } else {
+            let mark = self.arena.mark();
+            self.arena.reset_limits();
+            let res = TypeChecker::new(&self.decls, &mut self.arena).check_decl(&decl);
+            self.arena.rewind(mark);
+            self.arena.reset_limits();
+            res?;
+            self.decls.insert(name, decl);
         }
-        let (nl, ll, lll, litl, el) = (
-            self.arena.name_len(),
-            self.arena.level_len(),
-            self.arena.level_list_len(),
-            self.arena.lit_len(),
-            self.arena.expr_len(),
-        );
-        let res = {
-            let mut tc = TypeChecker::new(&self.decls, &mut self.arena);
-            tc.check_decl(&decl)
-        };
-        self.arena.truncate_to(nl, ll, lll, litl, el);
-        res?;
-        self.decls.insert(name, decl);
+        self.note_builtin(name);
+        Ok(())
+    }
+
+    /// Terms at the height limit could not be checked; say so before recursing into them.
+    fn require_shallow(&self, terms: impl IntoIterator<Item = ExprId>) -> Result<(), KernelError> {
+        let max = self.arena.limits.max_height;
+        if terms.into_iter().any(|e| self.arena.get_expr_meta(e).height > max) { return Err(KernelError::ResourceLimit("term nested too deeply")); }
         Ok(())
     }
 
     /// Validate an inductive (or mutual inductive) block, enforce strict positivity and
     /// predicativity, generate constructors and recursors, and insert them atomically.
     pub fn add_inductive(&mut self, spec: InductiveSpec) -> Result<(), KernelError> {
-        let generated = check_inductive_block(&self.decls, &mut self.arena, &spec)?;
-        for d in generated {
+        self.require_shallow(spec.types.iter().flat_map(|t| std::iter::once(t.ty).chain(t.ctors.iter().map(|c| c.1))))?;
+        self.arena.reset_limits();
+        let res = check_inductive_block(&self.decls, &mut self.arena, &spec);
+        let halted = self.arena.halted();
+        self.arena.reset_limits();
+        if let Some(why) = halted { return Err(KernelError::ResourceLimit(why)); }
+        for d in res? {
             self.decls.insert(d.name(), d);
         }
+        for t in &spec.types { self.note_builtin(t.name); }
+        // `Char.ofNat` and `String.mk` can be constructors
+        for (c, _) in spec.types.iter().flat_map(|t| &t.ctors) { self.note_builtin(*c); }
         Ok(())
+    }
+
+    /// Compare what an export says about a generated constant (a recursor or a quotient
+    /// primitive) with the one the kernel generated: same type and same computation rules
+    /// up to the names of variables and universe parameters.
+    pub fn check_claim(&mut self, name: NameId, level_params: &[NameId], ty: ExprId, rules: Option<(bool, &[RecursorRule])>) -> Result<(), KernelError> {
+        let bad = KernelError::ClaimMismatch(name);
+        let (own_params, mut pairs) = match self.decls.get(&name) {
+            Some(Declaration::Quot { level_params, ty: own, .. }) if rules.is_none() => (level_params.clone(), vec![(ty, *own)]),
+            Some(Declaration::Recursor(r)) => {
+                let mut pairs = vec![(ty, r.ty)];
+                if let Some((k, rules)) = rules {
+                    if k != r.k || rules.len() != r.rules.len() { return Err(bad); }
+                    for (c, o) in rules.iter().zip(r.rules.iter()) {
+                        if c.ctor_name != o.ctor_name || c.num_fields != o.num_fields { return Err(bad); }
+                        pairs.push((c.rhs, o.rhs));
+                    }
+                }
+                (r.level_params.clone(), pairs)
+            }
+            _ => return Err(bad),
+        };
+        crate::check::check_unique_params(level_params)?;
+        if level_params.len() != own_params.len() { return Err(bad); }
+        self.require_shallow(pairs.iter().map(|p| p.0))?;
+        for (claim, _) in &pairs { crate::expr::expr_check_level_params(&self.arena, *claim, level_params)?; }
+        let mark = self.arena.mark();
+        self.arena.reset_limits();
+        let own: Vec<_> = own_params.iter().map(|&p| self.arena.lvl_param(p)).collect();
+        let mut tc = TypeChecker::new(&self.decls, &mut self.arena);
+        let same = pairs.drain(..).all(|(claim, ours)| {
+            let claim = crate::expr::instantiate_level_params(tc.arena, claim, level_params, &own);
+            crate::expr::alpha_eq(tc.arena, claim, ours)
+                || (tc.infer_type(claim).is_ok() && tc.is_def_eq(claim, ours).unwrap_or(false))
+        });
+        let halted = self.arena.halted();
+        self.arena.rewind(mark);
+        self.arena.reset_limits();
+        match halted {
+            Some(why) => Err(KernelError::ResourceLimit(why)),
+            None if same => Ok(()),
+            None => Err(bad),
+        }
     }
 
     /// Register Lean 4's four quotient primitives (`Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`).
@@ -178,15 +233,15 @@ impl Environment {
     pub fn add_quot(&mut self) -> Result<(), KernelError> {
         use crate::arena::BinderInfo::{Default as BD, Implicit as BI};
         let eq_n = self.arena.name_from_path("Eq");
-        if !self.decls.contains_key(&eq_n) {
-            return Err(KernelError::UnknownConstant(eq_n));
-        }
         let q_n = self.arena.name_from_path("Quot");
         let qmk_n = self.arena.name_from_path("Quot.mk");
         let qlift_n = self.arena.name_from_path("Quot.lift");
         let qind_n = self.arena.name_from_path("Quot.ind");
-        if self.decls.contains_key(&q_n) {
-            return Ok(());
+        if matches!(self.decls.get(&q_n), Some(Declaration::Quot { .. })) {
+            return Ok(()); // the export has one record for each of the four constants
+        }
+        if let Some(&n) = [q_n, qmk_n, qlift_n, qind_n].iter().find(|n| self.decls.contains_key(n)) {
+            return Err(KernelError::DuplicateDeclaration(n));
         }
         let u = self.arena.name_from_path("u");
         let v = self.arena.name_from_path("v");
@@ -229,6 +284,23 @@ impl Environment {
         let bq = self.arena.app(b2, b0);
         let qind_ty = pis(&mut self.arena, &[(BI, su), (BI, r_ty), (BI, beta_ty), (BD, all_a), (BD, q_ar_4)], bq);
 
+        // `Quot.lift` states its condition with `Eq`, so that must be Lean's equality:
+        // inductive Eq.{u} : {α : Sort u} → α → α → Prop | refl : ∀ {α} (a : α), Eq a a
+        let eq_ty = pis(&mut self.arena, &[(BI, su), (BD, b0), (BD, b1)], prop);
+        let eq_u = self.arena.const_(eq_n, [lu]);
+        let eq_aa = self.arena.app_n(eq_u, &[b1, b0, b0]);
+        let refl_ty = pis(&mut self.arena, &[(BI, su), (BD, b0)], eq_aa);
+        let Some(Declaration::Inductive(eq)) = self.decls.get(&eq_n) else { return Err(KernelError::UnknownConstant(eq_n)) };
+        let eq_ctor = eq.ctors.first().and_then(|c| self.decls.get(c)).map(Declaration::ty);
+        let (eq_params, eq_n_ctors, eq_own) = (eq.level_params.clone(), eq.ctors.len(), eq.ty);
+        let eq_ok = eq_params.len() == 1 && eq_n_ctors == 1 && [(Some(eq_own), eq_ty), (eq_ctor, refl_ty)].into_iter().all(|(own, want)| {
+            let Some(own) = own else { return false };
+            let own = crate::expr::instantiate_level_params(&mut self.arena, own, &eq_params, &[lu]);
+            crate::expr::alpha_eq(&mut self.arena, own, want)
+        });
+        if !eq_ok { return Err(KernelError::InvalidInductive("quotients need Lean's Eq".into())); }
+
+        self.arena.reset_limits();
         let decls = [
             Declaration::Quot { name: q_n, level_params: Box::new([u]), ty: q_ty, kind: QuotKind::Type },
             Declaration::Quot { name: qmk_n, level_params: Box::new([u]), ty: qmk_ty, kind: QuotKind::Ctor },
@@ -261,12 +333,18 @@ impl Environment {
     pub fn set_deferred_checking(&mut self, on: bool) { self.defer = on; }
 
     fn require_known_consts(&self, e: ExprId) -> Result<(), KernelError> {
-        let mut missing = None;
+        let (mut missing, mut literal) = (None, None);
         any_subexpr(&self.arena, e, |_, _| false, |d| {
+            if let ExprData::Lit(l) = d {
+                // a literal stands for constants too (`Nat.succ`, `String.ofList`, ...)
+                literal = literal.take().or(crate::check::literal_type(&self.arena, *l).err());
+                return literal.is_some();
+            }
             let (ExprData::Const(n, _) | ExprData::Proj { struct_name: n, .. }) = d else { return false };
             if !self.decls.contains_key(n) { missing = Some(*n); }
             missing.is_some()
         });
+        if let Some(err) = literal { return Err(err); }
         missing.map_or(Ok(()), |n| Err(KernelError::UnknownConstant(n)))
     }
 
