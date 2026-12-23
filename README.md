@@ -116,7 +116,7 @@ WASM exports:
 - `check(input: &str) -> String`: verifies an export and returns JSON with counts, the non-standard axioms and the theorems that use `sorryAx`, or a formatted error.
 - `audit(input: &str, decl_name: &str) -> String`: verifies and audits the full environment (empty `decl_name`) or one declaration's transitive axiom footprint.
 - `why(input: &str, from_name: &str, to_name: &str) -> String`: verifies and returns the shortest dependency chain from `from_name` to `to_name`.
-- `version() -> String`: returns the Rigor package version (`0.4.0`).
+- `version() -> String`: returns the Rigor package version (`0.5.0`).
 
 Exports come from [lean4export](https://github.com/leanprover/lean4export):
 `lake env lean4export Init > Init.ndjson`.

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.5.0] - 2026-12-24
 
 ### Fixed (kernel soundness: each of these let a crafted export prove `False`)
 - The recursor of an inductive type in `Sort u` could eliminate into any universe, although the type is

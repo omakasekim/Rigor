@@ -4,7 +4,7 @@ Rigor는 `#![forbid(unsafe_code)]` 및 외부 의존성 0개의 순수 Rust로 �
 
 English documentation: [`README.md`](./README.md) | Live WASM demo: <https://omakasekim.github.io/rigor/>
 
-## 주요 기능 (v0.4.0)
+## 주요 기능 (v0.5.0)
 
 - **최소 신뢰 커널 (`crates/kernel`, 주석·테스트 제외 약 3,300줄)**: 16바이트 해시-콘싱 아레나, 우주 레벨 및 불평등 검사, 엄격한 양의성(strict positivity), 큰 제거(large elimination), 몫 타입(quotient), 증명 무관성, eta 변환, `Nat`/문자열 리터럴 및 병렬 선언 검증.
 - **공리 감사 및 의존성 경로 추적 (`crates/parser`)**: 전이적 공리 의존성(`--audit`, `#print axioms` 동등), `--forbid-sorry`/`--allow-axioms` 정책 검증, 최단 의존성 증인 경로 추적(`--why`), 역의존성(`--rdeps`), 선언 목록 필터링(`--list`).
