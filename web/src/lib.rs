@@ -19,10 +19,17 @@ pub fn version() -> String {
 pub fn check(input: &str) -> String {
     let mut env = Environment::new();
     match parse_and_check(input.as_bytes(), &mut env) {
-        Ok(stats) => format!(
-            "{{\"ok\":true,\"decls\":{},\"env_decls\":{},\"lines\":{},\"theorems\":{},\"defs\":{},\"inductives\":{},\"axioms\":{}}}",
-            stats.total_decls(), env.len(), stats.lines, stats.theorems, stats.defs, stats.inductives, stats.axioms
-        ),
+        Ok(stats) if stats.total_decls() == 0 => {
+            "{\"ok\":false,\"error\":\"no declarations in this file, so nothing was checked\"}".to_owned()
+        }
+        Ok(stats) => {
+            let report = audit_environment(&env);
+            format!(
+            "{{\"ok\":true,\"decls\":{},\"env_decls\":{},\"lines\":{},\"theorems\":{},\"defs\":{},\"inductives\":{},\"axioms\":{},\"non_standard_axioms\":{},\"sorry_theorems\":{}}}",
+                stats.total_decls(), env.len(), stats.lines, stats.theorems, stats.defs, stats.inductives, stats.axioms,
+                json_str_array(&report.non_standard_axioms), json_str_array(&report.sorry_theorems)
+            )
+        }
         Err(e) => {
             let msg = format_parse_error(&env.arena, &e);
             format!("{{\"ok\":false,\"error\":{}}}", json_str(&msg))

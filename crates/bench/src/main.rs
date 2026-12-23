@@ -22,7 +22,7 @@ use rigor_kernel::{
 use rigor_parser::{
     audit_environment, check_axiom_policy, check_decl_policy, format_parse_error, inspect_decl,
     list_decls, lookup_name, reverse_dependents, shortest_dependency_path, AuditReport,
-    AxiomPolicy, DeclInspection, DeclKind, ParseStats, PolicyViolation,
+    AxiomPolicy, AxiomUsage, DeclInspection, DeclKind, ParseStats, PolicyViolation,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,6 +32,7 @@ struct CheckOpts {
     json: bool,
     sequential: bool,
     threads: Option<usize>,
+    max_steps: Option<u64>,
     decl: Option<String>,
     target: Option<String>,
     kind: Option<DeclKind>,
@@ -50,6 +51,7 @@ fn print_usage() {
     println!("  rigor-bench --why <file> <decl> <dep> [OPTIONS]    Shortest dependency chain witness");
     println!("  rigor-bench --rdeps <file> <decl> [OPTIONS]        Direct reverse dependents of a decl");
     println!("  rigor-bench --list <file> [OPTIONS]                List verified declarations");
+    println!("  rigor-bench --builtins <file>                      Show which Nat shortcuts the export justifies");
     println!("  rigor-bench --generate-export <path> <n_decls>     Generate a synthetic export file");
     println!("  rigor-bench --stress-only [iters]                  Run kernel reduction stress loop");
     println!("  rigor-bench --version                              Print version");
@@ -58,6 +60,7 @@ fn print_usage() {
     println!("  --json                  Emit structured JSON output");
     println!("  --sequential            Check declarations sequentially while parsing");
     println!("  --threads <N>           Number of parallel worker threads");
+    println!("  --max-steps <N>         Give up on a declaration after N kernel steps (exit code 1)");
     println!("  --decl <NAME>           Target declaration for --audit (like Lean's #print axioms)");
     println!("  --kind <KIND>           Filter --list by kind (axiom|def|theorem|opaque|inductive|ctor|rec|quot)");
     println!("  --prefix <PREFIX>       Filter --list by dotted name prefix");
@@ -81,6 +84,11 @@ fn parse_opts(args: &[String]) -> Result<CheckOpts, String> {
                     return Err("--threads must be >= 1".into());
                 }
                 opts.threads = Some(n);
+            }
+            "--max-steps" => {
+                i += 1;
+                let v = args.get(i).ok_or("--max-steps requires an integer argument")?;
+                opts.max_steps = Some(v.parse().map_err(|_| format!("invalid --max-steps value '{v}'"))?);
             }
             "--decl" => {
                 i += 1;
@@ -255,6 +263,13 @@ fn main() {
                 }
                 return;
             }
+            "--builtins" => {
+                let Some(path) = args.get(2).cloned() else {
+                    eprintln!("error: usage: rigor-bench --builtins <file>");
+                    std::process::exit(2);
+                };
+                std::process::exit(run_on_large_stack(move || run_builtins_file(&path)));
+            }
             "--generate-export" => {
                 let path = args.get(2).expect("usage: rigor-bench --generate-export <path> <n_decls>");
                 let n: usize = args
@@ -301,6 +316,9 @@ fn verify_file(
     let bytes = meta.len() as f64;
     let t0 = Instant::now();
     let mut env = Environment::new();
+    if let Some(n) = opts.max_steps {
+        env.arena.limits.max_steps = n;
+    }
     let threads = opts
         .threads
         .or_else(|| std::env::var("RIGOR_THREADS").ok().and_then(|v| v.parse().ok()))
@@ -312,9 +330,32 @@ fn verify_file(
         rigor_parser::parse_file_parallel(path, &mut env, threads)
     };
     let stats = res.map_err(|e| (1, format_parse_error(&env.arena, &e)))?;
+    if stats.total_decls() == 0 {
+        return Err((1, "no declarations in this file, so nothing was checked".into()));
+    }
     let secs = t0.elapsed().as_secs_f64();
     let mib = bytes / (1024.0 * 1024.0);
     Ok((env, stats, mib, secs))
+}
+
+/// Which arithmetic shortcuts the declarations of `path` justify. Reads the file only; the
+/// declarations are not verified.
+fn run_builtins_file(path: &str) -> i32 {
+    let mut env = Environment::new();
+    env.set_deferred_checking(true);
+    let res = File::open(path).map_err(rigor_parser::ParseError::from).and_then(|f| {
+        rigor_parser::parse_and_check(std::io::BufReader::with_capacity(1 << 20, f), &mut env)
+    });
+    if let Err(e) = res {
+        eprintln!("BUILTINS_FAIL file={path}: {}", format_parse_error(&env.arena, &e));
+        return 1;
+    }
+    println!("BUILTINS file={path} (declarations read, not verified)");
+    for (op, used, fingerprint) in env.builtin_report() {
+        let state = if used { "shortcut" } else if fingerprint.is_some() { "unfolded" } else { "absent" };
+        println!("  Nat.{op:<11} {state:<9} {}", fingerprint.unwrap_or_default());
+    }
+    0
 }
 
 fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
@@ -330,19 +371,12 @@ fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
         }
     };
     let need_policy = opts.policy.forbid_sorry || opts.policy.allow_axioms.is_some();
-    let report = if opts.json || need_policy {
-        Some(audit_environment(&env))
-    } else {
-        None
-    };
-    let violations = report
-        .as_ref()
-        .map(|r| check_axiom_policy(r, &opts.policy))
-        .unwrap_or_default();
+    // Always audit: "verified" means little without the axioms it rests on.
+    let report = audit_environment(&env);
+    let violations = if need_policy { check_axiom_policy(&report, &opts.policy) } else { Vec::new() };
 
     if opts.json {
         let ok = violations.is_empty();
-        let report_ref = report.as_ref().unwrap();
         println!(
             "{{\"ok\":{},\"version\":{},\"file\":{},\"format_version\":{},\"decls\":{},\"env_decls\":{},\"lines\":{},\"theorems\":{},\"defs\":{},\"inductives\":{},\"axioms\":{},\"opaques\":{},\"quots\":{},\"mib\":{:.4},\"time_ms\":{:.2},\"decls_per_sec\":{:.0},\"mib_per_sec\":{:.2},\"arena_exprs\":{},\"audit\":{},\"policy_violations\":{}}}",
             ok,
@@ -363,7 +397,7 @@ fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
             if secs > 0.0 { stats.total_decls() as f64 / secs } else { 0.0 },
             if secs > 0.0 { mib / secs } else { 0.0 },
             env.arena.expr_len(),
-            audit_report_json(report_ref),
+            audit_report_json(&report),
             violations_json(&violations),
         );
         return if ok { 0 } else { 1 };
@@ -388,7 +422,37 @@ fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
         if secs > 0.0 { mib / secs } else { 0.0 },
         env.arena.expr_len()
     );
+    print_axioms(&report);
     0
+}
+
+/// One line per axiom that something depends on.
+fn print_axioms(report: &AuditReport) {
+    let used: Vec<_> = report.axioms.iter().filter(|ax| ax.dependent_decls > 0).collect();
+    if used.is_empty() {
+        println!("  axioms used: (none)");
+    }
+    for ax in used {
+        println!(
+            "  axiom {:<36} [{}]  decls={}  theorems={}",
+            ax.name, axiom_tag(ax), ax.dependent_decls, ax.dependent_theorems
+        );
+    }
+    if !report.sorry_theorems.is_empty() {
+        println!("  WARNING: {} theorem(s) are not proved, they use sorryAx", report.sorry_theorems.len());
+    }
+}
+
+fn axiom_tag(ax: &AxiomUsage) -> &'static str {
+    if ax.is_sorry {
+        "SORRY"
+    } else if ax.is_trust_extending {
+        "TRUST"
+    } else if ax.is_standard {
+        "standard"
+    } else {
+        "custom"
+    }
 }
 
 fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
@@ -474,18 +538,9 @@ fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
             secs * 1000.0
         );
         for ax in &report.axioms {
-            let tag = if ax.is_sorry {
-                "SORRY"
-            } else if ax.is_trust_extending {
-                "TRUST"
-            } else if ax.is_standard {
-                "standard"
-            } else {
-                "custom"
-            };
             println!(
                 "  axiom {:<36} [{}]  decls={}  theorems={}",
-                ax.name, tag, ax.dependent_decls, ax.dependent_theorems
+                ax.name, axiom_tag(ax), ax.dependent_decls, ax.dependent_theorems
             );
         }
         for v in &violations {
