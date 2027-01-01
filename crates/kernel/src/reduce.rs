@@ -210,10 +210,10 @@ impl<'a> TypeChecker<'a> {
                             let (mut mhead, mut margs) = self.app_spine(major);
                             // Structure eta in WHNF (Lean 4 `to_ctor_when_structure`):
                             // expand opaque `x : S` to `S.mk p... (x.0) ...` for non-Prop structures.
-                            if rec.rules.len() == 1 && rec.all.len() == 1 && rec.num_indices == 0
+                            if rec.rules.len() == 1 && rec.num_indices == 0
                                 && !matches!(self.arena.get_expr(mhead), ExprData::Const(cn, _) if *cn == rec.rules[0].ctor_name || *cn == name)
                             {
-                                if let Some((h, a)) = self.structure_ctor_form(rec.all[0], major, rec.rules[0].num_fields) {
+                                if let Some((h, a)) = self.structure_ctor_form(rec.major, major, rec.rules[0].num_fields) {
                                     (mhead, margs) = (h, a);
                                 }
                             }
@@ -261,7 +261,7 @@ impl<'a> TypeChecker<'a> {
 
     fn reduce_proj_head(&mut self, struct_name: NameId, idx: u32, expr: ExprId, cheap_proj: bool) -> Option<ExprId> {
         let ind = match self.decls.get(&struct_name)? {
-            Declaration::Inductive(i) if i.ctors.len() == 1 && i.num_indices == 0 => i,
+            Declaration::Inductive(i) if i.ctors.len() == 1 => i,
             _ => return None,
         };
         let val = if cheap_proj { self.whnf_no_delta(expr) } else { self.whnf_lit_ctor(expr) };
@@ -743,10 +743,10 @@ impl<'a> TypeChecker<'a> {
         Some((self.arena.intern_expr(ExprData::Const(ind.ctors[0], tls)), args))
     }
 
-    /// `name` as a structure: a non-recursive, non-mutual inductive with one constructor and no indices.
+    /// `name` as a structure: one constructor, no indices, and no recursion anywhere in its block.
     fn structure(&self, name: NameId) -> Option<&'a crate::env::InductiveInfo> {
         match self.decls.get(&name)? {
-            Declaration::Inductive(i) if !i.is_rec && i.ctors.len() == 1 && i.num_indices == 0 && i.all.len() == 1 => Some(i),
+            Declaration::Inductive(i) if !i.is_rec && i.ctors.len() == 1 && i.num_indices == 0 => Some(i),
             _ => None,
         }
     }

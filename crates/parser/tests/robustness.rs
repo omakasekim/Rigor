@@ -178,3 +178,102 @@ fn truncated_and_mutated_exports() {
         }
     }).unwrap().join().expect("no panic");
 }
+
+/// The terms one declaration may create are limited, so that it cannot fill the memory; the limit
+/// counts from the start of each declaration and says "not checked", never "ok".
+#[test]
+fn term_limit_counts_per_declaration() {
+    let mut x = Ex::new();
+    logic(&mut x);
+    nat(&mut x);
+    // (fun y => y) (.. (True.intro)) : fresh terms for every theorem
+    for k in 0..40 {
+        let (t, i, n, v0) = (x.c("True"), x.c("True.intro"), x.c("Nat"), x.bvar(0));
+        let mut e = x.lam(t, v0);
+        for j in 0..20 {
+            let lit = x.nat_lit(&format!("{}", 1000 * k + j));
+            let f = x.lam(n, e);
+            e = x.app(f, &[lit]);
+        }
+        let proof = x.app(e, &[i]);
+        x.thm(&format!("t{k}"), &[], t, proof);
+    }
+    let text = x.text();
+    let run = |max_terms: u32, deferred: bool| {
+        let mut env = Environment::new();
+        env.arena.limits.max_terms = max_terms;
+        env.set_deferred_checking(deferred);
+        parse_and_check(text.as_bytes(), &mut env)
+            .and_then(|_| env.check_deferred(2).map_err(|(_, err)| ParseError::Kernel { line: 0, err }))
+            .map_or_else(|e| e.to_string(), |_| "ok".into())
+    };
+    for deferred in [false, true] {
+        assert_eq!(run(400, deferred), "ok", "the whole file makes far more terms than one theorem");
+        assert!(run(3, deferred).contains("too many terms"));
+    }
+}
+
+/// An inductive block that is refused leaves nothing behind, neither its own types nor the auxiliary
+/// ones of a nested occurrence, so the name can still be declared properly.
+#[test]
+fn a_refused_inductive_type_leaves_no_trace() {
+    let mut x = Ex::new();
+    logic(&mut x);
+    list(&mut x);
+    let (type0, t, l, ff) = (x.type0(), x.c("T"), x.cnst("List", &[0]), x.c("False"));
+    let (lt, bad) = (x.app(l, &[t]), x.pi(t, ff));
+    let (nested, negative) = (x.pi(lt, t), x.pi(bad, t));
+    let good = x.text();
+    x.inductive(&[], 0, &[("T", type0, &[("T.node", nested), ("T.bad", negative)])]);
+    let refused = x.text()[good.len()..].to_owned();
+
+    let mut env = Environment::new();
+    parse_and_check(good.as_bytes(), &mut env).expect("the library");
+    let before = env.len();
+    let mut env2 = Environment::new();
+    parse_and_check(format!("{good}{refused}").as_bytes(), &mut env2).expect_err("negative occurrence");
+    assert_eq!(env2.len(), before, "provisional entries are gone");
+    let name = env2.arena.name_from_path("T");
+    assert!(env2.get(name).is_none());
+    let aux = env2.arena.name_str(name, "_nested_1");
+    assert!(env2.get(aux).is_none());
+}
+
+/// The records that make up most of an export have a short way through the parser. It must give the
+/// same result as the general one, which reads the same records written with spaces.
+#[test]
+fn both_ways_through_the_parser_agree() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/NatOps.v4.37.1.ndjson.gz");
+    let out = std::process::Command::new("gzip").args(["-dc", path]).output().expect("run gzip");
+    let text = String::from_utf8(out.stdout).expect("UTF-8 export");
+    let spaced: String = text.lines().map(|l| if l.contains("\"ie\"") { l.replacen('{', "{ ", 1) + "\n" } else { l.to_owned() + "\n" }).collect();
+    let ((a, sa), (b, sb)) = (rigor_parser::parse_str(&text).expect("plain"), rigor_parser::parse_str(&spaced).expect("spaced"));
+    assert_eq!((sa.exprs, sa.levels, sa.names, sa.total_decls()), (sb.exprs, sb.levels, sb.names, sb.total_decls()));
+    assert_eq!(a.arena.expr_len(), b.arena.expr_len());
+    for i in 0..a.arena.expr_len() {
+        let id = rigor_kernel::ExprId(i);
+        assert_eq!(a.arena.get_expr(id), b.arena.get_expr(id), "term {i}");
+    }
+
+    // and the short way is as strict: every line here is an error
+    let base = "{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"bvar\":0}\n{\"in\":1,\"str\":{\"pre\":0,\"str\":\"A\"}}\n{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}\n";
+    assert!(rigor_parser::parse_str(base).is_ok());
+    for bad in [
+        "{\"app\":{\"arg\":0,\"fn\":9},\"ie\":2}",                     // unknown term
+        "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":2}x",                    // trailing text
+        "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":2,\"ie\":3}",            // two ids
+        "{\"app\":{\"arg\":0,\"fn\":0,\"fn\":1},\"ie\":2}",            // two functions
+        "{\"app\":{\"arg\":-1,\"fn\":0},\"ie\":2}",
+        "{\"app\":{\"arg\":0.5,\"fn\":0},\"ie\":2}",
+        "{\"app\":{\"arg\":,\"fn\":0},\"ie\":2}",
+        "{\"app\":{\"arg\":0,\"fn\":0},\"ie\":99999999999999999999}",
+        "{\"app\":{\"arg\":0,\"fn\":0}}",
+        "{\"const\":{\"name\":7,\"us\":[]},\"ie\":2}",
+        "{\"const\":{\"name\":1,\"us\":[0,]},\"ie\":2}",
+        "{\"const\":{\"name\":1,\"us\":[5]},\"ie\":2}",
+        "{\"forallE\":{\"binderInfo\":\"none\",\"body\":0,\"name\":0,\"type\":0},\"ie\":2}",
+        "{\"ie\":2,\"lam\":{\"binderInfo\":\"default\",\"body\":0,\"name\":0,\"type\":0}",
+    ] {
+        assert!(rigor_parser::parse_str(&format!("{base}{bad}\n")).is_err(), "{bad}");
+    }
+}

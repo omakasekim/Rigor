@@ -27,22 +27,30 @@ pub(crate) const OPS: [&str; 16] = ["succ", "log2", "add", "sub", "mul", "pow", 
 
 /// Fingerprints of the definitions whose equations cannot be checked directly.
 const KNOWN: &[(&str, &str)] = &[
-    // Lean v4.36.0-rc1
-    ("log2", "0c6d29dfa2f008d669d700e60d6b4b38687f5756a6959199929630f3f64315be"),
-    ("div", "2f6944104a8c65704edf9918019734ad1836c97ae2484b3bb8220081c77a417a"),
-    ("mod", "7ad4f6fcd39d4d691dadcb295dd998f07fc2a31ea6de3d861a43710b91897900"),
-    ("gcd", "792dc2c75292d8cb2063501d1842af187d9aaa1a411732c8342774d8866e80fc"),
-    ("land", "ce491a33e470ba553e7e10649f4da992fb736a520363039364768a2d050994a1"),
-    ("lor", "6ebcebf0ea1fe1ad2e7a79d2720934865a2a964739eed196282eae0081864eda"),
-    ("xor", "f0fe8de306f54c3ffc733b23c9e87f0fcfb9fb03c6e6a75418d9eae09db8d5a6"),
+    // Lean v4.29.1
+    ("log2", "36f32b55deb5277a68d7de405ca7a0b19b45f45fd46188e6a6e9bcd93ff907c3"),
+    ("div", "ab4e0f6609b61cc9885b2ab7d620df6594a717c5367766e0d0cb144ee7be0022"),
+    ("mod", "30d4f2b360728c0b010e58099e1a46d8aa09cb40742c6f77017f83ee05140a11"),
+    ("gcd", "6ac8904939fd9805749da0aca0d71e754e0c6bd320b2530fa115b1e6de69c3ce"),
+    ("land", "d942b89f8568a73e888a99e4593645ebb4638a200dcaf8d19e3000f65148b46e"),
+    ("lor", "5aa81a3b5acaf8a4129d06b170e15ce60527e8f624940fd9184e17e7009a2912"),
+    ("xor", "272e986ce312f457090c1ab312636b8a7394a5f28556f856fd9246de476a14ac"),
     // Lean v4.33.1
-    ("log2", "180d62f0dd72fd74aef6e3ef363923f7c9ccef9d9f6251475dedcb882e787278"),
-    ("div", "2b7c1963b9a83ca4330be4669500d0d8942ac4831c93d390aed2190c789aff96"),
-    ("mod", "23ad4d09f8c54082add6a39cdcbf375205887250467c4a2afc63a65625b4c6d6"),
-    ("gcd", "6912ff6429ba9533c7e820cc2bc278b626360029e65ff6cc278a6d133e514373"),
-    ("land", "16a7346eea4cdd70207fe97a84f29de5277025264925e49ffbd5177a209ec47d"),
-    ("lor", "5aa15be3a1e8b3d497ec5107ae13dfdfd060134a125de3fff21a4b9f4e9441db"),
-    ("xor", "c2cb5d5c1379feff4cd701093fe64811577304c8f35dd3055af31ddd1d34da04"),
+    ("log2", "d97fc8011071a33ecd8efc323904121c37b5edc991658877572a5e97e89ab7f8"),
+    ("div", "009abb8296a0c3b57e06c97ca2c9ff68c429ba209272982dc1b3feaf28b3d857"),
+    ("mod", "f7a88e386b7136981661025b8fd37bf10e7723eeeda3276a717470322c6348fa"),
+    ("gcd", "c20eb233f3b4e67fccae8a0928c0b445c1c6a9c4cf7ed332cedb8bb338d6733c"),
+    ("land", "43e6a3d14c2b98d2b267f6c716d1e9dc5913e3fe5a7d88bdd6fdc7ac38b0de7d"),
+    ("lor", "d8327a06f254fb1576f888a86a4642ac8a7bb94e193deec131d769ef6a96d20d"),
+    ("xor", "46a071262061be0bad35cf56846d413ed7aea9f14de23b412df84071e176ab65"),
+    // Lean v4.35.0 to v4.37.1
+    ("log2", "d7d466b347add5a0eabd49c29d1a7855d5e20c3811818669b39500ec15850c14"),
+    ("div", "631e98c83db19c6a38fb22bbee10c763639b11935029c43201ea63fe4bf85822"),
+    ("mod", "557c371ccdfea4cb003b745ed9f8bad9141eb37b278444a3530fda8329a652be"),
+    ("gcd", "89efffda5bb06f00918af499e8ed50cdab5919081cd5b67b6fac2ae1f8351fb7"),
+    ("land", "c918222989a1aa67255586319b303df78345558329d28b01ef8f1b162019bcc6"),
+    ("lor", "3ad66c83169c9111e03de88c7b73df81b64cce124a4c813e0e2c23ea2975d727"),
+    ("xor", "3741b664705e1650993cfdc2040c738fd7b5a689d3b322351e88f7f7272fb9ba"),
 ];
 
 #[derive(Debug, Copy, Clone, Default)]
@@ -127,9 +135,6 @@ impl Environment {
         }
     }
 
-    /// SHA-256 over a definition and, transitively, everything it is built from. Proofs count
-    /// only by name and statement: two proofs of one statement are equal, so they cannot change
-    /// a value.
     /// The arithmetic shortcuts: name, whether it is in use, and its fingerprint if it is declared.
     pub fn builtin_report(&self) -> Vec<(&'static str, bool, Option<String>)> {
         OPS.iter().skip(1).map(|&op| {
@@ -138,6 +143,11 @@ impl Environment {
             (op, self.arena.builtins.has(op), name.map(|n| self.fingerprint(n)))
         }).collect()
     }
+
+    /// SHA-256 over a definition and, transitively, everything it is built from. Theorems, together
+    /// with the arguments they are applied to, count only as "a proof": what has to be proved at
+    /// that place follows from the term around it, and two proofs of one statement are equal, so they
+    /// cannot change a value. Lean's releases often rename or restate such auxiliary theorems.
     pub fn fingerprint(&self, root: NameId) -> String {
         let mut h = Hasher { env: self, exprs: FxHashMap::default(), found: Vec::new() };
         let (mut seen, mut stack, mut parts) = (FxHashSet::default(), vec![root], Vec::new());
@@ -239,6 +249,12 @@ impl TypeChecker<'_> {
     }
 }
 
+/// Is `e` a theorem, possibly applied to arguments?
+fn is_proof_by_theorem(env: &Environment, mut e: ExprId) -> bool {
+    while let ExprData::App(f, _) = *env.arena.get_expr(e) { e = f; }
+    matches!(*env.arena.get_expr(e), ExprData::Const(n, _) if matches!(env.get(n), Some(Declaration::Theorem { .. })))
+}
+
 type Digest = [u8; 32];
 
 struct Hasher<'a> {
@@ -268,6 +284,7 @@ impl Hasher<'_> {
     }
     fn expr(&mut self, e: ExprId) -> Digest {
         if let Some(&d) = self.exprs.get(&e) { return d; }
+        if is_proof_by_theorem(self.env, e) { return sha256(b"T"); }
         let arena = &self.env.arena;
         let mut buf: Vec<u8> = Vec::new();
         match *arena.get_expr(e) {
@@ -300,8 +317,8 @@ impl Hasher<'_> {
     }
     /// Digest of `e`, whose constants are part of the definition.
     fn part(&mut self, e: ExprId) -> Digest {
-        let found = &mut self.found;
-        crate::expr::any_subexpr(&self.env.arena, e, |_, _| false, |d| {
+        let (env, found) = (self.env, &mut self.found);
+        crate::expr::any_subexpr(&env.arena, e, |_, x| is_proof_by_theorem(env, x), |d| {
             if let ExprData::Const(n, _) | ExprData::Proj { struct_name: n, .. } = d { found.push(*n); }
             false
         });
@@ -313,9 +330,9 @@ impl Hasher<'_> {
         let mut buf: Vec<u8> = Vec::new();
         for &p in d.level_params() { buf.extend(self.name(p)); }
         match d {
-            Declaration::Axiom { ty, .. } => { buf.push(b'A'); buf.extend(self.expr(*ty)); }
-            Declaration::Theorem { ty, .. } => { buf.push(b'T'); buf.extend(self.expr(*ty)); }
-            Declaration::Quot { ty, .. } => { buf.push(b'Q'); buf.extend(self.expr(*ty)); }
+            Declaration::Axiom { ty, .. } => { buf.push(b'A'); buf.extend(self.part(*ty)); }
+            Declaration::Theorem { ty, .. } => { buf.push(b'T'); buf.extend(self.part(*ty)); }
+            Declaration::Quot { ty, .. } => { buf.push(b'Q'); buf.extend(self.part(*ty)); }
             Declaration::Definition { ty, val, .. } => { buf.push(b'D'); buf.extend(self.part(*ty)); buf.extend(self.part(*val)); }
             Declaration::Opaque { ty, val, .. } => { buf.push(b'O'); buf.extend(self.part(*ty)); buf.extend(self.part(*val)); }
             Declaration::Inductive(i) => {

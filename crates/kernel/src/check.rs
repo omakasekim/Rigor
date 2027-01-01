@@ -205,48 +205,51 @@ impl<'a> TypeChecker<'a> {
         }
     }
 
-    /// Infer the type of a structure projection `Proj(S, idx, e)` while enforcing the
-    /// Prop-elimination / Subsingleton soundness guard (never smuggle Type witnesses out of Prop).
+    /// The type of field `idx` of `expr`, whose type must be an inductive type with one constructor.
+    /// It may have indices or belong to a mutual block. Out of a proof only proofs can be projected.
     fn infer_proj(&mut self, struct_name: NameId, idx: u32, expr: ExprId) -> Result<ExprId, KernelError> {
         let err = |reason| KernelError::InvalidProjection { struct_name, idx, reason };
-        let ind = match self.decls.get(&struct_name) {
-            Some(Declaration::Inductive(i)) => i,
-            _ => return Err(err("not an inductive type")),
-        };
-        if ind.ctors.len() != 1 || ind.num_indices != 0 || ind.all.len() != 1 {
-            return Err(err("projection requires a non-mutual, 0-index, 1-constructor structure"));
-        }
-        let Some(Declaration::Constructor(ctor)) = self.decls.get(&ind.ctors[0]) else {
+        let Some(Declaration::Inductive(ind)) = self.decls.get(&struct_name) else { return Err(err("not an inductive type")) };
+        let [ctor] = *ind.ctors else { return Err(err("projection requires a type with exactly one constructor")) };
+        let Some(Declaration::Constructor(ctor)) = self.decls.get(&ctor) else {
             return Err(err("structure constructor missing"));
         };
         if idx >= ctor.num_fields {
             return Err(err("field index out of bounds"));
         }
         let expr_ty = self.infer_type(expr)?;
-        let expr_ty_whnf = self.whnf(expr_ty);
-        let (head, args) = self.app_spine(expr_ty_whnf);
+        let expr_ty = self.whnf(expr_ty);
+        let (head, args) = self.app_spine(expr_ty);
         let lvls: Box<[LevelId]> = match *self.arena.get_expr(head) {
-            ExprData::Const(n, ls) if n == struct_name && args.len() == ind.num_params as usize => {
+            ExprData::Const(n, ls) if n == struct_name && args.len() == (ind.num_params + ind.num_indices) as usize => {
                 self.arena.get_level_list(ls).into()
             }
             _ => return Err(err("expression type does not match structure")),
         };
+        // `S.{u} : Sort u` is a proposition only at some universes, so look at the type at hand.
+        let is_proof = ind.is_prop || (!lvls.is_empty() && {
+            let sort = self.infer_sort(expr_ty)?;
+            level_is_zero(self.arena, sort)
+        });
 
         let ctor_ty = instantiate_level_params(self.arena, ctor.ty, &ctor.level_params, &lvls);
-        // parameters, then the earlier fields as projections of `expr`, then field `idx`'s type
-        let earlier: Vec<ExprId> = (0..idx).map(|i| self.arena.proj(struct_name, i, expr)).collect();
-        let args: Vec<ExprId> = args.into_iter().chain(earlier).collect();
-        let (cur, complete) = self.inst_pis(ctor_ty, &args);
-        let cur = self.whnf(cur);
-        let ExprData::Pi { ty, .. } = *self.arena.get_expr(cur) else { unreachable!("constructor field telescope mismatch") };
+        let (mut cur, complete) = self.inst_pis(ctor_ty, &args[..ind.num_params as usize]);
         assert!(complete, "constructor telescope mismatch");
-        if ind.is_prop && !ind.can_elim_large {
-            let field_sort = self.infer_sort(ty)?;
-            if !level_is_zero(self.arena, field_sort) {
-                return Err(err("cannot project non-Prop field out of a non-Subsingleton Prop inductive"));
+        // the earlier fields become projections of `expr`
+        for i in 0..=idx {
+            cur = self.whnf(cur);
+            let ExprData::Pi { ty, body, .. } = *self.arena.get_expr(cur) else { unreachable!("constructor field telescope mismatch") };
+            if is_proof && (i == idx || !self.arena.get_expr_meta(body).is_closed()) {
+                let field_sort = self.infer_sort(ty)?;
+                if !level_is_zero(self.arena, field_sort) {
+                    return Err(err("cannot project data out of a proof"));
+                }
             }
+            if i == idx { return Ok(ty); }
+            let earlier = self.arena.proj(struct_name, i, expr);
+            cur = instantiate1(self.arena, body, earlier);
         }
-        Ok(ty)
+        unreachable!("the loop returns at field `idx`")
     }
 
     /// Check that `decl` is completely well-formed and well-typed in the current environment.

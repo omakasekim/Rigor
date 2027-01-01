@@ -100,6 +100,8 @@ pub struct Limits {
     pub max_height: u16,
     /// Size of a universe level.
     pub max_level_size: u32,
+    /// New terms per declaration, which bounds the memory it can take.
+    pub max_terms: u32,
 }
 
 impl Default for Limits {
@@ -107,9 +109,9 @@ impl Default for Limits {
     /// `Environment::check_deferred` and the command line use); a browser gives WebAssembly about 1 MiB.
     fn default() -> Self {
         if cfg!(target_arch = "wasm32") {
-            Limits { max_steps: 1_000_000_000, max_depth: 1_000, max_height: 2_000, max_level_size: 500 }
+            Limits { max_steps: 1_000_000_000, max_depth: 1_000, max_height: 2_000, max_level_size: 500, max_terms: 4_000_000 }
         } else {
-            Limits { max_steps: 4_000_000_000, max_depth: 100_000, max_height: 60_000, max_level_size: 10_000 }
+            Limits { max_steps: 4_000_000_000, max_depth: 100_000, max_height: 60_000, max_level_size: 10_000, max_terms: 30_000_000 }
         }
     }
 }
@@ -154,10 +156,15 @@ pub struct Arena {
     /// storing only `u32` ids (equality is checked against `exprs`), so each expression is
     /// stored once rather than again as a hash-map key.
     expr_table: Vec<u32>,
+    /// One byte of the hash for each slot of `expr_table` (0 for a free slot). Most searches end here,
+    /// without a look at the expressions themselves, which are spread over hundreds of megabytes.
+    expr_tags: Vec<u8>,
     expr_table_len: usize,
     bvar_cache: [u32; 32],
     pub limits: Limits,
     steps_left: u64,
+    /// Ids from here on are new since the last [`Arena::reset_limits`].
+    terms_from: u32,
     pub(crate) depth: u32,
     /// Set once a limit was reached, until [`Arena::reset_limits`].
     halted: Option<&'static str>,
@@ -204,10 +211,12 @@ impl Arena {
             exprs: Vec::new(),
             expr_meta: Vec::new(),
             expr_table: Vec::new(),
+            expr_tags: Vec::new(),
             expr_table_len: 0,
             bvar_cache: [u32::MAX; 32],
             limits: p.map_or_else(Limits::default, |p| p.limits),
             steps_left: p.map_or_else(Limits::default, |p| p.limits).max_steps,
+            terms_from: base(Arena::expr_len),
             depth: 0,
             halted: None,
             builtins: p.map_or_else(Default::default, |p| p.builtins),
@@ -227,6 +236,7 @@ impl Arena {
     /// Start a new declaration with a full step budget.
     pub fn reset_limits(&mut self) {
         self.steps_left = self.limits.max_steps;
+        self.terms_from = self.expr_len();
         self.depth = 0;
         self.halted = None;
     }
@@ -329,36 +339,46 @@ impl Arena {
         data.hash(&mut h);
         h.finish()
     }
+    /// The byte that stands for the hash `h` in `expr_tags`; never 0.
+    #[inline]
+    fn tag(h: u64) -> u8 { (h >> 56) as u8 | 1 }
     /// Data of an expression owned by this arena (not the parent).
     #[inline]
     fn own_expr(&self, id: u32) -> &ExprData { &self.exprs[(id - self.expr_base) as usize] }
     fn table_find(&self, data: &ExprData, h: u64) -> Option<ExprId> {
         if self.expr_table.is_empty() { return None; }
-        let mask = self.expr_table.len() - 1;
+        let (mask, tag) = (self.expr_table.len() - 1, Self::tag(h));
         let mut i = h as usize & mask;
         loop {
-            let s = self.expr_table[i];
-            if s == u32::MAX { return None; }
-            if self.own_expr(s) == data { return Some(ExprId(s)); }
+            let t = self.expr_tags[i];
+            if t == 0 { return None; }
+            if t == tag {
+                let s = self.expr_table[i];
+                if self.own_expr(s) == data { return Some(ExprId(s)); }
+            }
             i = (i + 1) & mask;
         }
     }
-    fn table_place(table: &mut [u32], id: u32, h: u64) {
+    fn table_place(table: &mut [u32], tags: &mut [u8], id: u32, h: u64) {
         let mask = table.len() - 1;
         let mut i = h as usize & mask;
-        while table[i] != u32::MAX { i = (i + 1) & mask; }
+        while tags[i] != 0 { i = (i + 1) & mask; }
         table[i] = id;
+        tags[i] = Self::tag(h);
+    }
+    /// The index rebuilt with `cap` slots (a power of two).
+    fn table_resize(&mut self, cap: usize) {
+        let (mut table, mut tags) = (vec![u32::MAX; cap], vec![0u8; cap]);
+        for &s in self.expr_table.iter().filter(|&&s| s != u32::MAX) {
+            Self::table_place(&mut table, &mut tags, s, Self::expr_hash(self.own_expr(s)));
+        }
+        (self.expr_table, self.expr_tags) = (table, tags);
     }
     fn table_insert(&mut self, id: u32, h: u64) {
         if (self.expr_table_len + 1) * 4 > self.expr_table.len() * 3 {
-            let cap = (self.expr_table.len() * 2).max(1024);
-            let mut grown = vec![u32::MAX; cap];
-            for &s in self.expr_table.iter().filter(|&&s| s != u32::MAX) {
-                Self::table_place(&mut grown, s, Self::expr_hash(self.own_expr(s)));
-            }
-            self.expr_table = grown;
+            self.table_resize((self.expr_table.len() * 2).max(1024));
         }
-        Self::table_place(&mut self.expr_table, id, h);
+        Self::table_place(&mut self.expr_table, &mut self.expr_tags, id, h);
         self.expr_table_len += 1;
     }
     /// Remove `id` with backward-shift deletion (keeps every probe chain intact).
@@ -376,14 +396,34 @@ impl Arena {
             let in_range = if i <= j { i < k && k <= j } else { i < k || k <= j };
             if !in_range {
                 self.expr_table[i] = s;
+                self.expr_tags[i] = self.expr_tags[j];
                 i = j;
             }
         }
         self.expr_table[i] = u32::MAX;
+        self.expr_tags[i] = 0;
         self.expr_table_len -= 1;
     }
     fn lookup_expr_h(&self, data: &ExprData, h: u64) -> Option<ExprId> {
-        self.table_find(data, h).or_else(|| self.parent.as_deref().and_then(|p| p.lookup_expr_h(data, h)))
+        self.table_find(data, h).or_else(|| match self.parent.as_deref() {
+            Some(p) if !self.has_own_part(data) => p.lookup_expr_h(data, h),
+            _ => None,
+        })
+    }
+    /// Is `data` built from something that only this arena has? Then the parent cannot contain it.
+    #[inline]
+    fn has_own_part(&self, data: &ExprData) -> bool {
+        let own = |e: ExprId| e.0 >= self.expr_base;
+        match *data {
+            ExprData::App(f, a) => own(f) || own(a),
+            ExprData::Lam { ty, body, .. } | ExprData::Pi { ty, body, .. } => own(ty) || own(body),
+            ExprData::Let { ty, val, body } => own(ty) || own(val) || own(body),
+            ExprData::Proj { expr, .. } => own(expr),
+            ExprData::Sort(l) => l.0 >= self.levels.base,
+            ExprData::Const(_, ls) => ls.0 >= self.level_lists.base,
+            ExprData::Lit(l) => l.0 >= self.lits.base,
+            ExprData::BVar(_) | ExprData::FVar(_) => false,
+        }
     }
     pub fn intern_expr(&mut self, data: ExprData) -> ExprId {
         if let ExprData::BVar(idx) = data { if (idx as usize) < 32 { return self.bvar(idx); } }
@@ -393,6 +433,8 @@ impl Arena {
         if meta.height > self.limits.max_height { self.halt("term nested too deeply"); }
         let id = ExprId(self.expr_len());
         assert!(id.0 < u32::MAX - 1, "expression arena full");
+        // `rewind` may have gone back below `terms_from`, hence the saturating subtraction
+        if id.0.saturating_sub(self.terms_from) >= self.limits.max_terms { self.halt("too many terms"); }
         self.exprs.push(data);
         self.expr_meta.push(meta);
         self.table_insert(id.0, h);
@@ -507,13 +549,7 @@ impl Arena {
         self.expr_meta.shrink_to_fit();
         let mut cap = 1024usize;
         while cap * 7 < self.expr_table_len * 8 + 8 { cap *= 2; }
-        if cap < self.expr_table.len() {
-            let mut packed = vec![u32::MAX; cap];
-            for &s in self.expr_table.iter().filter(|&&s| s != u32::MAX) {
-                Self::table_place(&mut packed, s, Self::expr_hash(self.own_expr(s)));
-            }
-            self.expr_table = packed;
-        }
+        if cap < self.expr_table.len() { self.table_resize(cap); }
     }
     /// The current length of every table, for [`Arena::rewind`].
     pub(crate) fn mark(&self) -> [u32; 5] {

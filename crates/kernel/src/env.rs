@@ -36,6 +36,8 @@ pub struct RecursorRule { pub ctor_name: NameId, pub num_fields: u32, pub rhs: E
 #[derive(Debug, Clone)]
 pub struct RecursorInfo {
     pub name: NameId, pub level_params: Box<[NameId]>, pub ty: ExprId, pub all: Box<[NameId]>,
+    /// The inductive type it eliminates: a member of `all`, or the type a member is nested in.
+    pub major: NameId,
     pub num_params: u32, pub num_indices: u32, pub num_motives: u32, pub num_minors: u32,
     pub rules: Box<[RecursorRule]>, pub k: bool,
 }
@@ -147,11 +149,13 @@ impl Environment {
             if let Some(v) = val { self.require_known_consts(v)?; }
             self.decls.insert(name, decl);
             self.deferred.push(name);
+            self.arena.reset_limits(); // the terms of the next declaration count from here
         } else {
             let mark = self.arena.mark();
             self.arena.reset_limits();
             let res = TypeChecker::new(&self.decls, &mut self.arena).check_decl(&decl);
-            self.arena.rewind(mark);
+            // An error names terms made during the check; keep them, so that it can be printed.
+            if res.is_ok() { self.arena.rewind(mark); }
             self.arena.reset_limits();
             res?;
             self.decls.insert(name, decl);
@@ -172,7 +176,7 @@ impl Environment {
     pub fn add_inductive(&mut self, spec: InductiveSpec) -> Result<(), KernelError> {
         self.require_shallow(spec.types.iter().flat_map(|t| std::iter::once(t.ty).chain(t.ctors.iter().map(|c| c.1))))?;
         self.arena.reset_limits();
-        let res = check_inductive_block(&self.decls, &mut self.arena, &spec);
+        let res = check_inductive_block(&mut self.decls, &mut self.arena, &spec);
         let halted = self.arena.halted();
         self.arena.reset_limits();
         if let Some(why) = halted { return Err(KernelError::ResourceLimit(why)); }
@@ -352,10 +356,18 @@ impl Environment {
     /// own scratch arena over the shared, read-only environment). On failure returns the
     /// earliest failing declaration in admission order; the environment is then unusable.
     pub fn check_deferred(&mut self, threads: usize) -> Result<(), (NameId, KernelError)> {
+        self.run_deferred(threads, false).into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// Like [`Environment::check_deferred`], but checks every declaration and returns all that
+    /// failed, in admission order. The environment is verified only if there are none.
+    pub fn check_deferred_all(&mut self, threads: usize) -> Vec<(NameId, KernelError)> { self.run_deferred(threads, true) }
+
+    fn run_deferred(&mut self, threads: usize, all: bool) -> Vec<(NameId, KernelError)> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let pending = std::mem::take(&mut self.deferred);
         let n = pending.len();
-        if n == 0 { return Ok(()); }
+        if n == 0 { return Vec::new(); }
         self.arena.shrink_for_sharing();
         let arena = Arc::new(std::mem::take(&mut self.arena));
         let decls = &self.decls;
@@ -365,36 +377,44 @@ impl Environment {
         let stride = coprime_stride(n);
         let next = AtomicUsize::new(0);
         let min_err_idx = AtomicUsize::new(usize::MAX);
-        let first_err: std::sync::Mutex<Option<(usize, NameId, KernelError)>> = std::sync::Mutex::new(None);
+        let errors: std::sync::Mutex<Vec<(usize, NameId, KernelError)>> = std::sync::Mutex::new(Vec::new());
         let n_threads = threads.max(1).min(n);
         std::thread::scope(|sc| {
             for _ in 0..n_threads {
-                let (arena, pending, next, min_err_idx, first_err) =
-                    (&arena, &pending, &next, &min_err_idx, &first_err);
+                let (arena, pending, next, min_err_idx, errors) =
+                    (&arena, &pending, &next, &min_err_idx, &errors);
                 std::thread::Builder::new()
                     .stack_size(1 << 30)
                     .spawn_scoped(sc, move || loop {
                         let k = next.fetch_add(1, Ordering::Relaxed);
                         if k >= n { break; }
                         let i = ((k as u128 * stride as u128) % n as u128) as usize;
-                        if i >= min_err_idx.load(Ordering::Relaxed) { continue; }
+                        if !all && i >= min_err_idx.load(Ordering::Relaxed) { continue; }
                         let decl = &decls[&pending[i]];
                         let mut scratch = Arena::child(Arc::clone(arena));
                         let res = TypeChecker::new(decls, &mut scratch).check_decl(decl);
                         if let Err(e) = res {
                             min_err_idx.fetch_min(i, Ordering::Relaxed);
-                            let mut g = first_err.lock().unwrap();
-                            if g.as_ref().is_none_or(|(j, _, _)| i < *j) { *g = Some((i, pending[i], e)); }
+                            errors.lock().unwrap().push((i, pending[i], e));
                         }
                     })
                     .expect("spawn checker thread");
             }
         });
         self.arena = Arc::try_unwrap(arena).unwrap_or_else(|_| unreachable!("worker arenas are dropped"));
-        match first_err.into_inner().unwrap() {
-            Some((_, name, e)) => Err((name, e)),
-            None => Ok(()),
-        }
+        let mut errors = errors.into_inner().unwrap();
+        errors.sort_by_key(|(i, _, _)| *i);
+        if !all { errors.truncate(1); }
+        // The terms an error names were made in a worker's arena, which is gone. The check is
+        // deterministic, so doing it once more in the main arena gives the same error with terms that
+        // can be printed. A check that reached a limit names none and is not repeated.
+        self.arena.reset_limits();
+        errors.into_iter().map(|(_, name, e)| {
+            if matches!(e, KernelError::ResourceLimit(_)) { return (name, e); }
+            let again = TypeChecker::new(&self.decls, &mut self.arena).check_decl(&self.decls[&name]);
+            self.arena.reset_limits();
+            (name, again.err().unwrap_or(e))
+        }).collect()
     }
 
     /// Consume this environment and return its underlying arena and verified declarations.

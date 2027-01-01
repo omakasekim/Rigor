@@ -1,9 +1,11 @@
 //! The arithmetic shortcuts against the definitions they stand for, on Lean's own definitions
-//! (exports of the `Nat` operations of Lean v4.33.1 and v4.36.0-rc1).
+//! (exports of the `Nat` operations of four Lean versions from v4.29.1 to v4.37.1).
 
 mod common;
 use common::verdicts;
+use rigor_parser::parse_str;
 
+const VERSIONS: [&str; 4] = ["v4.29.1", "v4.33.1", "v4.36.0-rc1", "v4.37.1"];
 const OPS: [&str; 15] = ["log2", "add", "sub", "mul", "pow", "div", "mod", "gcd", "beq", "ble", "land", "lor", "xor", "shiftLeft", "shiftRight"];
 
 fn export(version: &str) -> String {
@@ -116,7 +118,7 @@ fn small_cases(op: &str) -> Vec<(u128, u128, u128)> {
 
 #[test]
 fn shortcuts_agree_with_the_unfolded_definitions() {
-    for version in ["v4.36.0-rc1", "v4.33.1"] {
+    let run = |version: &str| {
         let base = export(version);
         for op in OPS {
             // The export itself does arithmetic on large numbers with these two; their
@@ -130,7 +132,44 @@ fn shortcuts_agree_with_the_unfolded_definitions() {
             slow.facts(&format!("{op}X"), op, &cases);
             assert_eq!(verdicts(&slow.text)[0], Ok(()), "{version} Nat.{op} by unfolding");
         }
+    };
+    std::thread::scope(|sc| for version in VERSIONS { sc.spawn(move || run(version)); });
+}
+
+/// The operations whose shortcut is in use after reading `text`.
+fn in_use(text: &str) -> Vec<&'static str> {
+    let (env, _) = parse_str(text).expect("the export verifies");
+    env.builtin_report().into_iter().filter(|r| r.1).map(|r| r.0).collect()
+}
+
+#[test]
+fn every_shortcut_is_in_use_for_the_supported_versions() {
+    for version in VERSIONS {
+        let on = in_use(&export(version));
+        for op in OPS { assert!(on.contains(&op), "{version}: Nat.{op} is unfolded"); }
     }
+}
+
+/// Lean's releases rename and repackage the auxiliary theorems inside these definitions. That must not
+/// switch a shortcut off (it did, and `Std` of Lean v4.37.1 then ran out of memory), while any change
+/// to what the function computes must.
+#[test]
+fn fingerprints_ignore_proofs_and_nothing_else() {
+    let base = export("v4.37.1");
+    let renamed = base.replace("\"str\":\"_proof_1\"", "\"str\":\"_other_proof\"").replace("\"str\":\"mod_lt\"", "\"str\":\"mod_less\"");
+    assert_ne!(base, renamed);
+    assert_eq!(in_use(&renamed), in_use(&base), "renamed theorems");
+
+    // the same definitions, but `Nat.gcd` is `fun m n => Nat.sub m n`
+    let mut x = Lines::new(without_shortcut(&base, "gcd"));
+    let nat = x.name(0, "Nat");
+    let (gcd, sub) = (x.name(nat, "gcd"), x.name(nat, "sub"));
+    let n = x.expr(format!("\"const\":{{\"name\":{nat},\"us\":[]}}"));
+    let f = x.expr(format!("\"const\":{{\"name\":{sub},\"us\":[]}}"));
+    let ty = x.expr(format!("\"forallE\":{{\"binderInfo\":\"default\",\"body\":{n},\"name\":0,\"type\":{n}}}"));
+    let ty = x.expr(format!("\"forallE\":{{\"binderInfo\":\"default\",\"body\":{ty},\"name\":0,\"type\":{n}}}"));
+    x.text += &format!("{{\"def\":{{\"all\":[{gcd}],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":{gcd},\"safety\":\"safe\",\"type\":{ty},\"value\":{f}}}}}\n");
+    assert!(!in_use(&x.text).contains(&"gcd"), "a different function under the name Nat.gcd");
 }
 
 #[test]

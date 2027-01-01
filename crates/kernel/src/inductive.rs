@@ -6,8 +6,8 @@ use crate::check::TypeChecker;
 use crate::env::{ConstructorInfo, Declaration, InductiveInfo, RecursorInfo, RecursorRule};
 use crate::error::KernelError;
 use crate::expr::{
-    abstract_fvars, expr_check_level_params, expr_mentions_any_const, expr_mentions_fvar,
-    instantiate1, instantiate_level_params, replace_expr,
+    abstract_fvars, alpha_eq, any_subexpr, expr_check_level_params, expr_mentions_any_const, instantiate1,
+    instantiate_level_params, map_expr, replace_expr,
 };
 use crate::hash::FxHashMap;
 use crate::level::{level_eq, level_is_nonzero, level_is_zero, level_leq};
@@ -93,11 +93,24 @@ fn ind_info(spec: &InductiveSpec, p: &ParsedInd, all: Box<[NameId]>, is_rec: boo
 }
 
 /// Validate a (possibly mutual or nested) inductive block and generate Inductive, Constructor,
-/// and Recursor declarations.
+/// and Recursor declarations. While it runs, `decls` also holds provisional entries for the types of
+/// the block; they are gone when it returns, whatever the result.
 pub fn check_inductive_block(
-    decls: &FxHashMap<NameId, Declaration>,
+    decls: &mut FxHashMap<NameId, Declaration>,
     arena: &mut Arena,
     spec: &InductiveSpec,
+) -> Result<Vec<Declaration>, KernelError> {
+    let mut provisional = Vec::new();
+    let res = check_block(decls, arena, spec, &mut provisional);
+    for n in provisional { decls.remove(&n); }
+    res
+}
+
+fn check_block(
+    decls: &mut FxHashMap<NameId, Declaration>,
+    arena: &mut Arena,
+    spec: &InductiveSpec,
+    provisional: &mut Vec<NameId>,
 ) -> Result<Vec<Declaration>, KernelError> {
     if spec.types.is_empty() {
         return Err(KernelError::InvalidInductive("empty inductive block".into()));
@@ -115,11 +128,10 @@ pub fn check_inductive_block(
     }
 
     // 1. Validate inductive headers and register provisional inductive constants.
-    let mut work_decls = decls.clone();
     let mut parsed_inds = Vec::with_capacity(orig_n);
     let param_lvls: Vec<LevelId> = spec.level_params.iter().map(|&p| arena.lvl_param(p)).collect();
     {
-        let mut tc = TypeChecker::new(&work_decls, arena);
+        let mut tc = TypeChecker::new(decls, arena);
         let mut hdr_params: Vec<Binder> = Vec::new();
         for (ti, t) in spec.types.iter().enumerate() {
             expr_check_level_params(tc.arena, t.ty, &spec.level_params)?;
@@ -163,155 +175,23 @@ pub fn check_inductive_block(
         }
     }
     for p in &parsed_inds {
-        work_decls.insert(p.name, ind_info(spec, p, orig_names.clone().into(), false, false));
+        provisional.push(p.name);
+        decls.insert(p.name, ind_info(spec, p, orig_names.clone().into(), false, false));
     }
     // Check the constructor types as the user wrote them, before any auxiliary name exists that
     // they could refer to.
     {
-        let mut tc = TypeChecker::new(&work_decls, arena);
+        let mut tc = TypeChecker::new(decls, arena);
         for &(_, cty) in spec.types.iter().flat_map(|t| &t.ctors) {
             expr_check_level_params(tc.arena, cty, &spec.level_params)?;
             tc.infer_sort(cty)?;
         }
     }
 
-    // 2. Discover & expand any nested inductives (e.g., `Array Syntax`, `List Syntax`) into
-    //    auxiliary mutual types so strict positivity, universes, and recursors are checked uniformly.
-    let mut all_types = spec.types.clone();
-    let mut nested_aux: Vec<NestedAux> = Vec::new();
-    {
-        let mut ti = 0usize;
-        while ti < all_types.len() {
-            let ctors_snapshot = all_types[ti].ctors.clone();
-            for (ci, &(_, orig_cty)) in ctors_snapshot.iter().enumerate() {
-                let mut tc = TypeChecker::new(&work_decls, arena);
-                let (p_fvs, _) = open_pis(&mut tc, all_types[0].ty, spec.num_params as usize);
-                let p_fve: Vec<ExprId> = p_fvs.iter().map(|b| tc.arena.fvar(b.fv)).collect();
-                let mut cur = tc.inst_pis(orig_cty, &p_fve).0;
-                let mut fields = Vec::new();
-                let mut new_aux_to_add: Vec<(InductiveTypeSpec, ParsedInd, NestedAux)> = Vec::new();
-                loop {
-                    cur = tc.whnf(cur);
-                    let ExprData::Pi { name, binder_info, mut ty, body } = *tc.arena.get_expr(cur) else { break };
-                    if expr_mentions_any_const(tc.arena, ty, &orig_names) {
-                        let mut fty = ty;
-                        let mut extra_pushed = 0usize;
-                        let mut bad_dom = false;
-                        loop {
-                            fty = tc.whnf(fty);
-                            let ExprData::Pi { ty: dom, body: eb, .. } = *tc.arena.get_expr(fty) else { break };
-                            if expr_mentions_any_const(tc.arena, dom, &orig_names) { bad_dom = true; break; }
-                            let efv = tc.push_local(dom, None);
-                            let efve = tc.arena.fvar(efv);
-                            extra_pushed += 1;
-                            fty = instantiate1(tc.arena, eb, efve);
-                        }
-                        if !bad_dom {
-                            let (hd, args) = tc.app_spine(fty);
-                            if let ExprData::Const(jn, jlvls_id) = *tc.arena.get_expr(hd) {
-                                let jlvls: Box<[LevelId]> = tc.arena.get_level_list(jlvls_id).into();
-                                if !orig_names.contains(&jn) && !nested_aux.iter().any(|x| x.aux_name == jn) {
-                                    if let Some(Declaration::Inductive(ji)) = decls.get(&jn) {
-                                        let jnp = ji.num_params as usize;
-                                        if ji.all.len() == 1 && args.len() == jnp + ji.num_indices as usize
-                                            && args[..jnp].iter().any(|&a| expr_mentions_any_const(tc.arena, a, &orig_names))
-                                            && !args[jnp..].iter().any(|&a| expr_mentions_any_const(tc.arena, a, &orig_names))
-                                            && !args[..jnp].iter().any(|&a| fields.iter().any(|fb: &Binder| expr_mentions_fvar(tc.arena, a, fb.fv)))
-                                        {
-                                            let j_head = tc.arena.intern_expr(ExprData::Const(jn, jlvls_id));
-                                            let orig_app = tc.arena.app_n(j_head, &args[..jnp]);
-                                            let aux_name = if let Some(ex) = nested_aux.iter().find(|x| x.orig_app == orig_app)
-                                                .or_else(|| new_aux_to_add.iter().find(|(_, _, x)| x.orig_app == orig_app).map(|(_, _, x)| x))
-                                            {
-                                                ex.aux_name
-                                            } else {
-                                                // a name nobody uses: the user may have declared `T._nested_1`
-                                                let mut idx = nested_aux.len() + new_aux_to_add.len() + 1;
-                                                let an = loop {
-                                                    let an = tc.arena.name_str(spec.types[0].name, &format!("_nested_{idx}"));
-                                                    if !decls.contains_key(&an) && !seen.contains(&an)
-                                                        && !nested_aux.iter().chain(new_aux_to_add.iter().map(|(_, _, x)| x)).any(|x| x.aux_name == an) { break an; }
-                                                    idx += 1;
-                                                };
-                                                let aux_head = tc.arena.const_(an, &param_lvls);
-                                                let aux_app = tc.arena.app_n(aux_head, &p_fve);
-                                                // Build auxiliary type: instantiate `ji.ty` with `jlvls` & `args[..jnp]`, wrap `p_fvs`.
-                                                let jty = instantiate_level_params(tc.arena, ji.ty, &ji.level_params, &jlvls);
-                                                let jty = tc.inst_pis(jty, &args[..jnp]).0;
-                                                let mut j_indices = Vec::new();
-                                                let mut jc = jty;
-                                                let j_res_lvl = loop {
-                                                    jc = tc.whnf(jc);
-                                                    match *tc.arena.get_expr(jc) {
-                                                        ExprData::Pi { name: in_, binder_info: ibi, ty: ity, body: ib } => {
-                                                            let ifv = tc.fresh_fvar();
-                                                            let ifve = tc.arena.fvar(ifv);
-                                                            j_indices.push(Binder { name: in_, bi: ibi, ty: ity, fv: ifv });
-                                                            jc = instantiate1(tc.arena, ib, ifve);
-                                                        }
-                                                        ExprData::Sort(l) => break l,
-                                                        _ => break Arena::LEVEL_ZERO,
-                                                    }
-                                                };
-                                                let aux_ty = wrap(tc.arena, &p_fvs, jty, true);
-                                                let mut aux_ctors = Vec::new();
-                                                let mut aux_ctor_map = Vec::new();
-                                                for (k, &orig_cn) in ji.ctors.iter().enumerate() {
-                                                    let Some(Declaration::Constructor(oc)) = decls.get(&orig_cn) else { continue };
-                                                    let octy = instantiate_level_params(tc.arena, oc.ty, &oc.level_params, &jlvls);
-                                                    let octy = tc.inst_pis(octy, &args[..jnp]).0;
-                                                    let octy = replace_expr(tc.arena, octy, orig_app, aux_app);
-                                                    let aux_cn = tc.arena.name_num(an, k as u64);
-                                                    let aux_cty = wrap(tc.arena, &p_fvs, octy, true);
-                                                    let orig_c_head = tc.arena.intern_expr(ExprData::Const(orig_cn, jlvls_id));
-                                                    let orig_c_app = tc.arena.app_n(orig_c_head, &args[..jnp]);
-                                                    aux_ctors.push((aux_cn, aux_cty));
-                                                    aux_ctor_map.push((aux_cn, orig_cn, orig_c_app));
-                                                }
-                                                let pi = ParsedInd {
-                                                    name: an, ty: aux_ty, indices: j_indices, res_lvl: j_res_lvl,
-                                                    is_prop: level_is_zero(tc.arena, j_res_lvl),
-                                                    ctor_names: aux_ctors.iter().map(|(c, _)| *c).collect(),
-                                                };
-                                                let its = InductiveTypeSpec { name: an, ty: aux_ty, ctors: aux_ctors };
-                                                new_aux_to_add.push((its, pi, NestedAux { aux_name: an, orig_app, ctors: aux_ctor_map }));
-                                                an
-                                            };
-                                            let aux_head = tc.arena.const_(aux_name, &param_lvls);
-                                            let aux_app = tc.arena.app_n(aux_head, &p_fve);
-                                            ty = replace_expr(tc.arena, ty, orig_app, aux_app);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        for _ in 0..extra_pushed { tc.pop_local(); }
-                    }
-                    let fv = tc.push_local(ty, None);
-                    let fve = tc.arena.fvar(fv);
-                    fields.push(Binder { name, bi: binder_info, ty, fv });
-                    cur = instantiate1(tc.arena, body, fve);
-                }
-                if !new_aux_to_add.is_empty() || !nested_aux.is_empty() {
-                    let inner = wrap(tc.arena, &fields, cur, true);
-                    all_types[ti].ctors[ci].1 = wrap(tc.arena, &p_fvs, inner, true);
-                }
-                for _ in &fields { tc.pop_local(); }
-                for _ in &p_fvs { tc.pop_local(); }
-                drop(tc);
-                for (its, pi, aux) in new_aux_to_add {
-                    if !level_eq(arena, pi.res_lvl, parsed_inds[0].res_lvl) {
-                        return Err(KernelError::InvalidInductive("nested inductive types must live in the same universe".into()));
-                    }
-                    work_decls.insert(pi.name, ind_info(spec, &pi, Box::new([pi.name]), true, false));
-                    parsed_inds.push(pi);
-                    all_types.push(its);
-                    nested_aux.push(aux);
-                }
-            }
-            ti += 1;
-        }
-    }
+    // 2. Turn nested occurrences (`Array Syntax`, `List Syntax`) into auxiliary mutual types, so that
+    //    strict positivity, universes, and recursors are checked uniformly.
+    let (mut all_types, mut nested_aux) = (spec.types.clone(), Vec::new());
+    expand_nested(decls, arena, spec, provisional, &mut all_types, &mut parsed_inds, &mut nested_aux)?;
 
     let all_names: Vec<NameId> = all_types.iter().map(|t| t.name).collect();
     let rec_names: Vec<NameId> = (0..all_types.len())
@@ -325,7 +205,7 @@ pub fn check_inductive_block(
     }
 
     // 3. Validate all constructors (original + expanded nested) for universe bounds and strict positivity.
-    let mut tc = TypeChecker::new(&work_decls, arena);
+    let mut tc = TypeChecker::new(decls, arena);
     let (param_fvs, _) = open_pis(&mut tc, all_types[0].ty, spec.num_params as usize);
     let param_fve: Vec<ExprId> = param_fvs.iter().map(|p| tc.arena.fvar(p.fv)).collect();
     for p in &mut parsed_inds {
@@ -366,10 +246,9 @@ pub fn check_inductive_block(
                 }
                 if expr_mentions_any_const(tc.arena, ty, &all_names) {
                     is_rec = true;
-                    let rf = check_strict_positivity(
+                    rec_fields.extend(check_strict_positivity(
                         &mut tc, ind.name, cname, ty, &all_names, &param_lvls, &param_fve, fields.len(),
-                    )?;
-                    rec_fields.push(rf);
+                    )?);
                 }
                 let fv = tc.push_local(ty, None);
                 let fve = tc.arena.fvar(fv);
@@ -557,8 +436,14 @@ pub fn check_inductive_block(
         }
 
         let k_like = parsed_inds.len() == 1 && ind.is_prop && rules.len() == 1 && rules[0].num_fields == 0;
+        let mut major = ind.name;
+        if ti >= orig_n {
+            let (head, _) = tc.app_spine(nested_aux[ti - orig_n].orig_app);
+            let ExprData::Const(n, _) = *tc.arena.get_expr(head) else { unreachable!("nested occurrence of a constant") };
+            major = n;
+        }
         out.push(Declaration::Recursor(RecursorInfo {
-            name: rec_names[ti], level_params: rec_lvls.clone(), ty: rec_ty, all: orig_all_box.clone(),
+            major, name: rec_names[ti], level_params: rec_lvls.clone(), ty: rec_ty, all: orig_all_box.clone(),
             num_params: spec.num_params, num_indices: ind.indices.len() as u32,
             num_motives: parsed_inds.len() as u32, num_minors: parsed_ctors.len() as u32,
             rules: rules.into(), k: k_like,
@@ -567,6 +452,132 @@ pub fn check_inductive_block(
     Ok(out)
 }
 
+/// Lean's `elim_nested_inductive`. Wherever a constructor applies an inductive type `J` that is already
+/// declared to parameters mentioning a type of the block, `J params` is replaced by a new type of the
+/// block with the constructors of `J` at these parameters. The constructors of the new types are
+/// expanded in the same way, so `J` may itself be nested, and the whole mutual block of `J` is taken over.
+fn expand_nested(
+    decls: &mut FxHashMap<NameId, Declaration>,
+    arena: &mut Arena,
+    spec: &InductiveSpec,
+    provisional: &mut Vec<NameId>,
+    all_types: &mut Vec<InductiveTypeSpec>,
+    parsed_inds: &mut Vec<ParsedInd>,
+    nested_aux: &mut Vec<NestedAux>,
+) -> Result<(), KernelError> {
+    let param_lvls: Vec<LevelId> = spec.level_params.iter().map(|&p| arena.lvl_param(p)).collect();
+    let orig_names: Vec<NameId> = spec.types.iter().map(|t| t.name).collect();
+    let taken: Vec<NameId> = spec.types.iter().flat_map(|t| t.ctors.iter().map(|c| c.0)).chain(orig_names.iter().copied()).collect();
+    // The parameters are the same locals here and when the constructors are checked.
+    let (p_fvs, p_fve) = {
+        let mut tc = TypeChecker::new(decls, arena);
+        let (p_fvs, _) = open_pis(&mut tc, spec.types[0].ty, spec.num_params as usize);
+        let p_fve: Vec<ExprId> = p_fvs.iter().map(|b| tc.arena.fvar(b.fv)).collect();
+        (p_fvs, p_fve)
+    };
+    let own_apps: Vec<ExprId> = orig_names.iter().map(|&n| {
+        let head = arena.const_(n, &param_lvls);
+        arena.app_n(head, &p_fve)
+    }).collect();
+    let (mut ti, mut first_new) = (0usize, all_types.len());
+    while ti < all_types.len() {
+        for ci in 0..all_types[ti].ctors.len() {
+            let cty = all_types[ti].ctors[ci].1;
+            let body = TypeChecker::new(decls, arena).inst_pis(cty, &p_fve).0;
+            // As in Lean, a type of the block occurs only as it is being defined: at these very
+            // parameters and universes, even where reduction would remove it.
+            let elsewhere = |d: &ExprData| matches!(d, ExprData::Const(n, _) if orig_names.contains(n));
+            if ti < spec.types.len() && any_subexpr(arena, body, |_, x| own_apps.contains(&x), elsewhere) {
+                return Err(KernelError::NonPositiveInductive { ind: all_types[ti].name, ctor: all_types[ti].ctors[ci].0 });
+            }
+            let mut failed = None;
+            let expanded = map_expr(arena, body, |arena, node, _| {
+                if failed.is_some() || !matches!(arena.get_expr(node), ExprData::App(..)) { return None; }
+                let (mut head, mut args) = (node, Vec::new());
+                while let ExprData::App(f, a) = *arena.get_expr(head) { args.push(a); head = f; }
+                args.reverse();
+                let ExprData::Const(jn, j_lvls) = *arena.get_expr(head) else { return None };
+                let Some(Declaration::Inductive(j)) = decls.get(&jn) else { return None };
+                let np = j.num_params as usize;
+                if orig_names.contains(&jn) || args.len() < np || !args[..np].iter().any(|&a| expr_mentions_any_const(arena, a, &orig_names)) { return None; }
+                if args[..np].iter().any(|&a| !arena.get_expr_meta(a).is_closed()) {
+                    failed = Some("the parameters of a nested inductive type must not contain local variables");
+                    return None;
+                }
+                let orig_app = arena.app_n(head, &args[..np]);
+                let known = nested_aux.iter().find(|x| alpha_eq(arena, x.orig_app, orig_app)).map(|x| x.aux_name);
+                let aux_name = known.unwrap_or_else(|| {
+                    let lvls: Box<[LevelId]> = arena.get_level_list(j_lvls).into();
+                    let mut mine = jn;
+                    for &k in j.all.iter() {
+                        let Some(Declaration::Inductive(ki)) = decls.get(&k) else { unreachable!("member of a declared block") };
+                        // a name nobody uses: the user may have declared `T._nested_1`
+                        let mut idx = nested_aux.len() + 1;
+                        let an = loop {
+                            let an = arena.name_str(spec.types[0].name, &format!("_nested_{idx}"));
+                            if !decls.contains_key(&an) && !taken.contains(&an) && !nested_aux.iter().any(|x: &NestedAux| x.aux_name == an) { break an; }
+                            idx += 1;
+                        };
+                        if k == jn { mine = an; }
+                        let k_head = arena.const_(k, &lvls);
+                        let k_app = arena.app_n(k_head, &args[..np]);
+                        let ty = instantiate_level_params(arena, ki.ty, &ki.level_params, &lvls);
+                        let (mut ctors, mut ctor_map) = (Vec::new(), Vec::new());
+                        for (i, &cn) in ki.ctors.iter().enumerate() {
+                            let Some(Declaration::Constructor(oc)) = decls.get(&cn) else { unreachable!("constructor of a declared type") };
+                            let acn = arena.name_num(an, i as u64);
+                            ctors.push((acn, instantiate_level_params(arena, oc.ty, &oc.level_params, &lvls)));
+                            let c_head = arena.const_(cn, &lvls);
+                            ctor_map.push((acn, cn, arena.app_n(c_head, &args[..np])));
+                        }
+                        all_types.push(InductiveTypeSpec { name: an, ty, ctors });
+                        nested_aux.push(NestedAux { aux_name: an, orig_app: k_app, ctors: ctor_map });
+                    }
+                    mine
+                });
+                let aux_head = arena.const_(aux_name, &param_lvls);
+                let aux_app = arena.app_n(aux_head, &p_fve);
+                Some(arena.app_n(aux_app, &args[np..]))
+            });
+            if let Some(why) = failed { return Err(KernelError::InvalidInductive(why.into())); }
+            if expanded != body { all_types[ti].ctors[ci].1 = wrap(arena, &p_fvs, expanded, true); }
+            // Give the new types their parameters, and declare them before anything is checked.
+            for k in first_new..all_types.len() {
+                let (orig_app, name) = (nested_aux[k - spec.types.len()].orig_app, all_types[k].name);
+                let mut tc = TypeChecker::new(decls, arena);
+                let (_, args) = tc.app_spine(orig_app);
+                let ty = tc.inst_pis(all_types[k].ty, &args).0;
+                // `J T` with indices of type `T` would be defined together with `T` and indexed by it.
+                // As in Lean, the type of a member of the block must make sense without the block.
+                if expr_mentions_any_const(tc.arena, ty, &orig_names) {
+                    return Err(KernelError::InvalidInductive("the indices of a nested inductive type must not depend on the type being defined".into()));
+                }
+                let (indices, sort) = open_pis(&mut tc, ty, usize::MAX);
+                let ExprData::Sort(res_lvl) = *tc.arena.get_expr(sort) else { unreachable!("declared inductive type ends in Sort") };
+                let ctor_tys: Vec<ExprId> = all_types[k].ctors.iter().map(|c| tc.inst_pis(c.1, &args).0).collect();
+                drop(tc);
+                if !level_eq(arena, res_lvl, parsed_inds[0].res_lvl) {
+                    return Err(KernelError::InvalidInductive("nested inductive types must live in the same universe".into()));
+                }
+                all_types[k].ty = wrap(arena, &p_fvs, ty, true);
+                for (c, cty) in all_types[k].ctors.iter_mut().zip(ctor_tys) { c.1 = wrap(arena, &p_fvs, cty, true); }
+                let p = ParsedInd {
+                    name, ty: all_types[k].ty, indices, res_lvl, is_prop: level_is_zero(arena, res_lvl),
+                    ctor_names: all_types[k].ctors.iter().map(|c| c.0).collect(),
+                };
+                provisional.push(name);
+                decls.insert(name, ind_info(spec, &p, Box::new([name]), true, false));
+                parsed_inds.push(p);
+            }
+            first_new = all_types.len();
+        }
+        ti += 1;
+    }
+    Ok(())
+}
+
+/// Lean's `check_positivity` for one constructor field. A field whose type, once reduced, still ends in
+/// a type of the block is recursive; one that no longer mentions the block is an ordinary field.
 #[allow(clippy::too_many_arguments)]
 fn check_strict_positivity(
     tc: &mut TypeChecker<'_>,
@@ -577,10 +588,14 @@ fn check_strict_positivity(
     param_lvls: &[LevelId],
     param_fve: &[ExprId],
     field_idx: usize,
-) -> Result<RecField, KernelError> {
+) -> Result<Option<RecField>, KernelError> {
     let mut extra = Vec::new();
     loop {
         ty = tc.whnf(ty);
+        if !expr_mentions_any_const(tc.arena, ty, all_names) {
+            for _ in &extra { tc.pop_local(); }
+            return Ok(None);
+        }
         let ExprData::Pi { name, binder_info, ty: dom, body } = *tc.arena.get_expr(ty) else { break };
         if expr_mentions_any_const(tc.arena, dom, all_names) {
             for _ in &extra { tc.pop_local(); }
@@ -609,5 +624,5 @@ fn check_strict_positivity(
     if target_indices.iter().any(|&ix| expr_mentions_any_const(tc.arena, ix, all_names)) {
         return Err(KernelError::NonPositiveInductive { ind, ctor });
     }
-    Ok(RecField { field_idx, target_ind, extra, target_indices })
+    Ok(Some(RecField { field_idx, target_ind, extra, target_indices }))
 }

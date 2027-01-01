@@ -337,6 +337,88 @@ fn parse_ndjson_hints(line: usize, v: &JVal<'_>) -> Result<ReducibilityHint, Par
     }
 }
 
+/// Reads a line that has exactly the layout `lean4export` gives it. Anything else is `None`, and the
+/// line then goes through [`JsonCursor`], which accepts every spelling and reports errors.
+struct Plain<'a>(&'a [u8]);
+
+impl Plain<'_> {
+    fn lit(&mut self, s: &str) -> Option<()> {
+        self.0 = self.0.strip_prefix(s.as_bytes())?;
+        Some(())
+    }
+    fn num(&mut self) -> Option<usize> {
+        let len = self.0.iter().take_while(|c| c.is_ascii_digit()).count();
+        if !(1..=18).contains(&len) { return None; } // 18 digits always fit
+        let (digits, rest) = self.0.split_at(len);
+        self.0 = rest;
+        usize::try_from(digits.iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0'))).ok()
+    }
+    /// The id at the end of a line, and nothing after it.
+    fn last_id(&mut self) -> Option<usize> {
+        self.lit(",\"ie\":")?;
+        let id = self.num()?;
+        self.lit("}")?;
+        self.0.is_empty().then_some(id)
+    }
+    /// The object of a `lam` or `forallE`: binder kind, body, name and type.
+    fn binder(&mut self) -> Option<(BinderInfo, usize, usize, usize)> {
+        self.lit("{\"binderInfo\":\"")?;
+        let bi = [
+            ("default\"", BinderInfo::Default), ("implicit\"", BinderInfo::Implicit),
+            ("instImplicit\"", BinderInfo::InstImplicit), ("strictImplicit\"", BinderInfo::StrictImplicit),
+        ].into_iter().find(|(s, _)| self.lit(s).is_some())?.1;
+        self.lit(",\"body\":")?;
+        let body = self.num()?;
+        self.lit(",\"name\":")?;
+        let name = self.num()?;
+        self.lit(",\"type\":")?;
+        let ty = self.num()?;
+        self.lit("}")?;
+        Some((bi, body, name, ty))
+    }
+}
+
+/// The records that make up most of an export.
+enum PlainExpr {
+    App { f: usize, a: usize },
+    Binder { pi: bool, bi: BinderInfo, body: usize, name: usize, ty: usize },
+    Const { name: usize, us: Vec<usize> },
+}
+
+fn plain_expr(text: &str) -> Option<(usize, PlainExpr)> {
+    let mut p = Plain(text.as_bytes());
+    if p.lit("{\"app\":{\"arg\":").is_some() {
+        let a = p.num()?;
+        p.lit(",\"fn\":")?;
+        let f = p.num()?;
+        p.lit("}")?;
+        Some((p.last_id()?, PlainExpr::App { f, a }))
+    } else if p.lit("{\"forallE\":").is_some() {
+        let (bi, body, name, ty) = p.binder()?;
+        Some((p.last_id()?, PlainExpr::Binder { pi: true, bi, body, name, ty }))
+    } else if p.lit("{\"const\":{\"name\":").is_some() {
+        let name = p.num()?;
+        p.lit(",\"us\":[")?;
+        let mut us = Vec::new();
+        if p.lit("]").is_none() {
+            loop {
+                us.push(p.num()?);
+                if p.lit(",").is_none() { break; }
+            }
+            p.lit("]")?;
+        }
+        p.lit("}")?;
+        Some((p.last_id()?, PlainExpr::Const { name, us }))
+    } else {
+        p.lit("{\"ie\":")?;
+        let id = p.num()?;
+        p.lit(",\"lam\":")?;
+        let (bi, body, name, ty) = p.binder()?;
+        p.lit("}")?;
+        p.0.is_empty().then_some((id, PlainExpr::Binder { pi: false, bi, body, name, ty }))
+    }
+}
+
 /// The `isUnsafe` flag; a value that is not a boolean is an error, not a "no".
 fn is_unsafe(line: usize, o: &JVal<'_>) -> Result<bool, ParseError> {
     o.field("isUnsafe").map_or(Ok(false), |v| v.as_bool(line, "isUnsafe"))
@@ -349,6 +431,27 @@ impl StreamParser {
         text: &str,
         env: &mut Environment,
     ) -> Result<(), ParseError> {
+        // These records nest three deep at most.
+        if let Some((id, e)) = plain_expr(text).filter(|_| self.limits.max_json_depth >= 3) {
+            let eid = match e {
+                PlainExpr::App { f, a } => {
+                    let (f, a) = (self.get_expr(line, f)?, self.get_expr(line, a)?);
+                    env.arena.app(f, a)
+                }
+                PlainExpr::Binder { pi, bi, body, name, ty } => {
+                    let (nm, ty, body) = (self.get_name(line, name)?, self.get_expr(line, ty)?, self.get_expr(line, body)?);
+                    if pi { env.arena.pi(nm, bi, ty, body) } else { env.arena.lam(nm, bi, ty, body) }
+                }
+                PlainExpr::Const { name, us } => {
+                    let nm = self.get_name(line, name)?;
+                    let lvls = us.into_iter().map(|u| self.get_level(line, u)).collect::<Result<Vec<_>, _>>()?;
+                    env.arena.const_(nm, lvls)
+                }
+            };
+            set_slot(&mut self.exprs, id, eid, line, &self.limits)?;
+            self.stats.exprs += 1;
+            return Ok(());
+        }
         let mut cur = JsonCursor::new(text, line, self.limits.max_json_depth);
         let root = cur.parse_val()?;
         cur.skip_ws();

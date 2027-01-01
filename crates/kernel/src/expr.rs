@@ -79,7 +79,7 @@ pub fn instantiate_level_params(arena: &mut Arena, e: ExprId, params: &[NameId],
 
 /// Rebuild `e` bottom-up, replacing the nodes for which `leaf` returns something. Recursion is
 /// bounded by the height of `e`, which the arena limits.
-fn map_expr(arena: &mut Arena, e: ExprId, mut leaf: impl FnMut(&mut Arena, ExprId, u32) -> Option<ExprId>) -> ExprId {
+pub(crate) fn map_expr(arena: &mut Arena, e: ExprId, mut leaf: impl FnMut(&mut Arena, ExprId, u32) -> Option<ExprId>) -> ExprId {
     let (mut cache, mut steps) = (None, 0u32);
     let res = map_children(arena, e, 0, &mut steps, &mut cache, &mut leaf);
     arena.tick(steps as u64);
@@ -168,10 +168,6 @@ pub fn expr_mentions_any_const(arena: &Arena, e: ExprId, targets: &[NameId]) -> 
         ExprData::Const(n, _) | ExprData::Proj { struct_name: n, .. } => targets.contains(n),
         _ => false,
     })
-}
-
-pub fn expr_mentions_fvar(arena: &Arena, e: ExprId, fvar: FVarId) -> bool {
-    any_subexpr(arena, e, |a, x| !a.get_expr_meta(x).has_fvar(), |d| matches!(d, ExprData::FVar(id) if *id == fvar))
 }
 
 pub fn expr_check_level_params(arena: &Arena, e: ExprId, allowed: &[NameId]) -> Result<(), KernelError> {

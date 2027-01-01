@@ -27,8 +27,9 @@ impl Hasher for FxHasher {
     fn write_u64(&mut self, i: u64) { self.add(i); }
     #[inline]
     fn write_usize(&mut self, i: usize) { self.add(i as u64); }
+    // The multiplication leaves the entropy in the high bits, and hash tables pick a slot by the low ones.
     #[inline]
-    fn finish(&self) -> u64 { self.hash }
+    fn finish(&self) -> u64 { self.hash.rotate_left(26) }
 }
 
 pub type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
