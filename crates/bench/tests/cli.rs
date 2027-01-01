@@ -268,3 +268,106 @@ fn cli_version_check_audit_inspect_and_policies() {
     let _ = fs::remove_file(valid_path);
     let _ = fs::remove_file(bad_path);
 }
+
+/// Two wrong theorems among good ones; the second one is about a term that the check makes itself.
+const TWO_WRONG: &str = "\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"P\"}}
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Q\"}}
+{\"in\":3,\"str\":{\"pre\":0,\"str\":\"p\"}}
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"good\"}}
+{\"in\":5,\"str\":{\"pre\":0,\"str\":\"wrong_const\"}}
+{\"in\":6,\"str\":{\"pre\":0,\"str\":\"wrong_fun\"}}
+{\"in\":7,\"str\":{\"pre\":0,\"str\":\"also_good\"}}
+{\"ie\":0,\"sort\":0}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":1,\"type\":0}}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":2,\"type\":0}}
+{\"const\":{\"name\":1,\"us\":[]},\"ie\":1}
+{\"const\":{\"name\":2,\"us\":[]},\"ie\":2}
+{\"axiom\":{\"isUnsafe\":false,\"levelParams\":[],\"name\":3,\"type\":1}}
+{\"const\":{\"name\":3,\"us\":[]},\"ie\":3}
+{\"thm\":{\"all\":[4],\"levelParams\":[],\"name\":4,\"type\":1,\"value\":3}}
+{\"thm\":{\"all\":[5],\"levelParams\":[],\"name\":5,\"type\":2,\"value\":3}}
+{\"bvar\":0,\"ie\":4}
+{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":3,\"type\":1}}
+{\"thm\":{\"all\":[6],\"levelParams\":[],\"name\":6,\"type\":2,\"value\":5}}
+{\"thm\":{\"all\":[7],\"levelParams\":[],\"name\":7,\"type\":1,\"value\":3}}
+";
+
+fn run(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(BIN).args(args).output().unwrap();
+    (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn keep_going_lists_every_failure() {
+    let path = write_temp("two_wrong", TWO_WRONG);
+    let file = path.to_str().unwrap();
+    for mode in [&["--threads", "4"][..], &["--sequential"]] {
+        let (code, out, err) = run(&[&["--check", file, "--keep-going"], mode].concat());
+        assert_eq!((code, out.as_str()), (Some(1), ""));
+        assert!(err.contains("2 of 7 declarations failed (2 rejected, 0 not checked to the end)"), "{err}");
+        assert!(err.contains("'wrong_const': type mismatch: expected 'Q', got 'P'"), "{err}");
+        assert!(err.contains("'wrong_fun': type mismatch: expected 'Q', got 'P -> P'"), "{err}");
+
+        // without the option the first failure ends the check
+        let (code, _, err) = run(&[&["--check", file], mode].concat());
+        assert_eq!(code, Some(1));
+        assert!(err.contains("expected 'Q', got 'P'") && !err.contains("wrong_fun"), "{err}");
+    }
+    let (code, out, _) = run(&["--check", file, "--keep-going", "--json"]);
+    assert_eq!(code, Some(1));
+    assert!(out.contains("\"ok\":false") && out.contains("\"failed\":[{\"name\":\"wrong_const\",\"rejected\":true,"), "{out}");
+    assert_eq!(out.lines().count(), 1, "{out}");
+
+    let (code, _, err) = run(&["--check", file, "--keep-going", "--max-steps", "0"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("5 of 7 declarations failed (0 rejected, 5 not checked to the end)"), "{err}");
+    let _ = fs::remove_file(path);
+}
+
+/// Terms that only a worker thread has seen are printed in full, not as ids.
+#[test]
+fn parallel_errors_name_real_terms() {
+    let only_fun: String = TWO_WRONG.lines().filter(|l| !l.contains("\"all\":[5]")).map(|l| l.to_owned() + "\n").collect();
+    let path = write_temp("worker_term", &only_fun);
+    let (code, _, err) = run(&["--check", path.to_str().unwrap(), "--threads", "4"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("expected 'Q', got 'P -> P'") && !err.contains("<temp"), "{err}");
+    let _ = fs::remove_file(path);
+}
+
+#[test]
+fn options_may_come_before_the_file() {
+    let path = write_temp("order", VALID_WITH_SORRY);
+    let file = path.to_str().unwrap();
+    let (code, out, _) = run(&["--check", "--threads", "2", "--json", file]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("\"ok\":true"), "{out}");
+    let (code, out, _) = run(&["--inspect", "--json", file, "pure_thm"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("pure_thm"), "{out}");
+    for (args, message) in [(&["--check", "--json"][..], "usage"), (&["--check", file, "--bogus"], "unknown option '--bogus'"), (&["--check", file, "--threads"], "requires an integer")] {
+        let (code, _, err) = run(args);
+        assert_eq!(code, Some(2));
+        assert!(err.contains(message), "{err}");
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// `rigor-bench ... | head` keeps the verdict; output lost for another reason is an error.
+#[cfg(target_os = "linux")]
+#[test]
+fn unread_and_unwritable_output() {
+    use std::process::Stdio;
+    let (good, bad) = (write_temp("pipe_good", VALID_WITH_SORRY), write_temp("pipe_bad", TWO_WRONG));
+    for (args, want) in [(vec!["--check", good.to_str().unwrap()], 0), (vec!["--check", bad.to_str().unwrap(), "--json"], 1)] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = Command::new(BIN).args(&args).stdout(writer).stderr(Stdio::null()).status().unwrap();
+        assert_eq!(status.code(), Some(want), "{args:?}");
+    }
+    let full = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let status = Command::new(BIN).args(["--check", good.to_str().unwrap()]).stdout(full).stderr(Stdio::null()).status().unwrap();
+    assert_eq!(status.code(), Some(2));
+    let _ = (fs::remove_file(good), fs::remove_file(bad));
+}

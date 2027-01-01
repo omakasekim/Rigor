@@ -2,7 +2,7 @@
 //!
 //! Modes:
 //!   rigor-bench                                                     Run benchmark & stress suite
-//!   rigor-bench --check <file> [--json] [--sequential] [--threads N]
+//!   rigor-bench --check <file> [--json] [--sequential] [--threads N] [--keep-going]
 //!                              [--forbid-sorry] [--allow-axioms A,B]
 //!   rigor-bench --audit <file> [--decl <name>] [--json] [--sequential]
 //!                              [--threads N] [--forbid-sorry] [--allow-axioms A,B]
@@ -17,20 +17,38 @@ use std::time::Instant;
 
 use rigor_kernel::{
     Arena, BinderInfo, Declaration, Environment, ExprId, InductiveSpec, InductiveTypeSpec,
-    ReducibilityHint,
+    KernelError, NameId, ReducibilityHint,
 };
 use rigor_parser::{
-    audit_environment, check_axiom_policy, check_decl_policy, format_parse_error, inspect_decl,
+    audit_environment, check_axiom_policy, check_decl_policy, format_kernel_error, format_name,
+    format_parse_error, inspect_decl,
     list_decls, lookup_name, reverse_dependents, shortest_dependency_path, AuditReport,
     AxiomPolicy, AxiomUsage, DeclInspection, DeclKind, ParseStats, PolicyViolation,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+macro_rules! say {
+    () => { write_line(format_args!("")) };
+    ($($arg:tt)*) => { write_line(format_args!($($arg)*)) };
+}
+
+/// `println!` for which a reader that stops early (`rigor-bench ... | head`) is no error: the exit code is
+/// still the verdict. Output lost for any other reason, such as a full disk, is exit code 2.
+fn write_line(line: std::fmt::Arguments<'_>) {
+    if let Err(e) = writeln!(std::io::stdout(), "{line}") {
+        if e.kind() != std::io::ErrorKind::BrokenPipe {
+            eprintln!("error: cannot write the output: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
 #[derive(Default)]
 struct CheckOpts {
     json: bool,
     sequential: bool,
+    keep_going: bool,
     threads: Option<usize>,
     max_steps: Option<u64>,
     decl: Option<String>,
@@ -41,31 +59,32 @@ struct CheckOpts {
 }
 
 fn print_usage() {
-    println!("rigor {VERSION} - Independent Lean 4 proof kernel, axiom auditor, and benchmark suite");
-    println!();
-    println!("USAGE:");
-    println!("  rigor-bench                                        Run benchmark & stress suite");
-    println!("  rigor-bench --check <file> [OPTIONS]               Verify a lean4export file");
-    println!("  rigor-bench --audit <file> [OPTIONS]               Verify and audit axiom footprint");
-    println!("  rigor-bench --inspect <file> <decl> [OPTIONS]      Verify and inspect one declaration");
-    println!("  rigor-bench --why <file> <decl> <dep> [OPTIONS]    Shortest dependency chain witness");
-    println!("  rigor-bench --rdeps <file> <decl> [OPTIONS]        Direct reverse dependents of a decl");
-    println!("  rigor-bench --list <file> [OPTIONS]                List verified declarations");
-    println!("  rigor-bench --builtins <file>                      Show which Nat shortcuts the export justifies");
-    println!("  rigor-bench --generate-export <path> <n_decls>     Generate a synthetic export file");
-    println!("  rigor-bench --stress-only [iters]                  Run kernel reduction stress loop");
-    println!("  rigor-bench --version                              Print version");
-    println!();
-    println!("OPTIONS:");
-    println!("  --json                  Emit structured JSON output");
-    println!("  --sequential            Check declarations sequentially while parsing");
-    println!("  --threads <N>           Number of parallel worker threads");
-    println!("  --max-steps <N>         Give up on a declaration after N kernel steps (exit code 1)");
-    println!("  --decl <NAME>           Target declaration for --audit (like Lean's #print axioms)");
-    println!("  --kind <KIND>           Filter --list by kind (axiom|def|theorem|opaque|inductive|ctor|rec|quot)");
-    println!("  --prefix <PREFIX>       Filter --list by dotted name prefix");
-    println!("  --forbid-sorry          Fail if sorryAx is present or depended upon");
-    println!("  --allow-axioms <LIST>   Comma-separated allowlist of permitted axiom names");
+    say!("rigor {VERSION} - Independent Lean 4 proof kernel, axiom auditor, and benchmark suite");
+    say!();
+    say!("USAGE:");
+    say!("  rigor-bench                                        Run benchmark & stress suite");
+    say!("  rigor-bench --check <file> [OPTIONS]               Verify a lean4export file");
+    say!("  rigor-bench --audit <file> [OPTIONS]               Verify and audit axiom footprint");
+    say!("  rigor-bench --inspect <file> <decl> [OPTIONS]      Verify and inspect one declaration");
+    say!("  rigor-bench --why <file> <decl> <dep> [OPTIONS]    Shortest dependency chain witness");
+    say!("  rigor-bench --rdeps <file> <decl> [OPTIONS]        Direct reverse dependents of a decl");
+    say!("  rigor-bench --list <file> [OPTIONS]                List verified declarations");
+    say!("  rigor-bench --builtins <file>                      Show which Nat shortcuts the export justifies");
+    say!("  rigor-bench --generate-export <path> <n_decls>     Generate a synthetic export file");
+    say!("  rigor-bench --stress-only [iters]                  Run kernel reduction stress loop");
+    say!("  rigor-bench --version                              Print version");
+    say!();
+    say!("OPTIONS:");
+    say!("  --json                  Emit structured JSON output");
+    say!("  --sequential            Check declarations sequentially while parsing");
+    say!("  --threads <N>           Number of parallel worker threads");
+    say!("  --keep-going            With --check: list every declaration that fails, not only the first");
+    say!("  --max-steps <N>         Give up on a declaration after N kernel steps (exit code 1)");
+    say!("  --decl <NAME>           Target declaration for --audit (like Lean's #print axioms)");
+    say!("  --kind <KIND>           Filter --list by kind (axiom|def|theorem|opaque|inductive|ctor|rec|quot)");
+    say!("  --prefix <PREFIX>       Filter --list by dotted name prefix");
+    say!("  --forbid-sorry          Fail if sorryAx is present or depended upon");
+    say!("  --allow-axioms <LIST>   Comma-separated allowlist of permitted axiom names");
 }
 
 fn parse_opts(args: &[String]) -> Result<CheckOpts, String> {
@@ -75,6 +94,7 @@ fn parse_opts(args: &[String]) -> Result<CheckOpts, String> {
         match args[i].as_str() {
             "--json" => opts.json = true,
             "--sequential" => opts.sequential = true,
+            "--keep-going" => opts.keep_going = true,
             "--forbid-sorry" => opts.policy.forbid_sorry = true,
             "--threads" => {
                 i += 1;
@@ -125,6 +145,25 @@ fn parse_opts(args: &[String]) -> Result<CheckOpts, String> {
     Ok(opts)
 }
 
+/// Options may stand before or after the file (and the declaration names); the commands below expect
+/// them after.
+fn options_last(args: &[String]) -> Vec<String> {
+    let (command, rest) = args.split_at(args.len().min(2));
+    let (mut names, mut options) = (command.to_vec(), Vec::new());
+    let mut rest = rest.iter().cloned();
+    while let Some(a) = rest.next() {
+        if !a.starts_with("--") { names.push(a); continue; }
+        let takes_value = matches!(a.as_str(), "--threads" | "--max-steps" | "--decl" | "--kind" | "--prefix" | "--allow-axioms");
+        options.push(a);
+        if takes_value { options.extend(rest.next()); }
+    }
+    names.append(&mut options);
+    names
+}
+
+/// The operand at position `i`, unless an option stands there because the operand is missing.
+fn operand(args: &[String], i: usize) -> Option<String> { args.get(i).filter(|a| !a.starts_with("--")).cloned() }
+
 fn run_on_large_stack<F>(f: F) -> i32
 where
     F: FnOnce() -> i32 + Send + 'static,
@@ -138,7 +177,7 @@ where
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let args = options_last(&env::args().collect::<Vec<_>>());
     if args.len() >= 2 {
         match args[1].as_str() {
             "-h" | "--help" => {
@@ -146,11 +185,11 @@ fn main() {
                 return;
             }
             "-V" | "--version" => {
-                println!("rigor {VERSION}");
+                say!("rigor {VERSION}");
                 return;
             }
             "--check" | "check" => {
-                let Some(path) = args.get(2).cloned() else {
+                let Some(path) = operand(&args, 2) else {
                     eprintln!("error: usage: rigor-bench --check <file> [OPTIONS]");
                     std::process::exit(2);
                 };
@@ -168,7 +207,7 @@ fn main() {
                 return;
             }
             "--audit" | "audit" => {
-                let Some(path) = args.get(2).cloned() else {
+                let Some(path) = operand(&args, 2) else {
                     eprintln!("error: usage: rigor-bench --audit <file> [OPTIONS]");
                     std::process::exit(2);
                 };
@@ -186,7 +225,7 @@ fn main() {
                 return;
             }
             "--inspect" | "inspect" => {
-                let (Some(path), Some(decl)) = (args.get(2).cloned(), args.get(3).cloned()) else {
+                let (Some(path), Some(decl)) = (operand(&args, 2), operand(&args, 3)) else {
                     eprintln!("error: usage: rigor-bench --inspect <file> <decl> [OPTIONS]");
                     std::process::exit(2);
                 };
@@ -206,7 +245,7 @@ fn main() {
             }
             "--why" | "why" => {
                 let (Some(path), Some(decl), Some(target)) =
-                    (args.get(2).cloned(), args.get(3).cloned(), args.get(4).cloned())
+                    (operand(&args, 2), operand(&args, 3), operand(&args, 4))
                 else {
                     eprintln!("error: usage: rigor-bench --why <file> <decl> <dep> [OPTIONS]");
                     std::process::exit(2);
@@ -227,7 +266,7 @@ fn main() {
                 return;
             }
             "--rdeps" | "rdeps" => {
-                let (Some(path), Some(decl)) = (args.get(2).cloned(), args.get(3).cloned()) else {
+                let (Some(path), Some(decl)) = (operand(&args, 2), operand(&args, 3)) else {
                     eprintln!("error: usage: rigor-bench --rdeps <file> <decl> [OPTIONS]");
                     std::process::exit(2);
                 };
@@ -246,7 +285,7 @@ fn main() {
                 return;
             }
             "--list" | "list" => {
-                let Some(path) = args.get(2).cloned() else {
+                let Some(path) = operand(&args, 2) else {
                     eprintln!("error: usage: rigor-bench --list <file> [OPTIONS]");
                     std::process::exit(2);
                 };
@@ -264,7 +303,7 @@ fn main() {
                 return;
             }
             "--builtins" => {
-                let Some(path) = args.get(2).cloned() else {
+                let Some(path) = operand(&args, 2) else {
                     eprintln!("error: usage: rigor-bench --builtins <file>");
                     std::process::exit(2);
                 };
@@ -294,8 +333,8 @@ fn main() {
         }
     }
 
-    println!("Rigor Phase 4 Benchmark & Stress Suite");
-    println!("======================================");
+    say!("Rigor Phase 4 Benchmark & Stress Suite");
+    say!("======================================");
     bench_arena_hash_consing();
     bench_church_reduction();
     bench_nat_iota_reduction();
@@ -310,9 +349,9 @@ fn main() {
 fn verify_file(
     path: &str,
     opts: &CheckOpts,
-) -> Result<(Environment, ParseStats, f64, f64), (i32, String)> {
+) -> Result<(Environment, ParseStats, f64, f64), Failure> {
     let meta = std::fs::metadata(path)
-        .map_err(|e| (2, format!("failed to stat '{path}': {e}")))?;
+        .map_err(|e| Failure::new(2, format!("failed to stat '{path}': {e}")))?;
     let bytes = meta.len() as f64;
     let t0 = Instant::now();
     let mut env = Environment::new();
@@ -324,18 +363,66 @@ fn verify_file(
         .or_else(|| std::env::var("RIGOR_THREADS").ok().and_then(|v| v.parse().ok()))
         .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1));
     let sequential = opts.sequential || std::env::var_os("RIGOR_SEQUENTIAL").is_some();
-    let res = if sequential {
+    let res = if opts.keep_going {
+        env.set_deferred_checking(true);
+        rigor_parser::parse_file(path, &mut env)
+    } else if sequential {
         rigor_parser::parse_file(path, &mut env)
     } else {
         rigor_parser::parse_file_parallel(path, &mut env, threads)
     };
-    let stats = res.map_err(|e| (1, format_parse_error(&env.arena, &e)))?;
+    let stats = res.map_err(|e| Failure::new(1, format_parse_error(&env.arena, &e)))?;
     if stats.total_decls() == 0 {
-        return Err((1, "no declarations in this file, so nothing was checked".into()));
+        return Err(Failure::new(1, "no declarations in this file, so nothing was checked"));
+    }
+    if opts.keep_going {
+        let failed = env.check_deferred_all(if sequential { 1 } else { threads });
+        if !failed.is_empty() {
+            return Err(Failure::of_declarations(&env, &failed, stats.total_decls()));
+        }
     }
     let secs = t0.elapsed().as_secs_f64();
     let mib = bytes / (1024.0 * 1024.0);
     Ok((env, stats, mib, secs))
+}
+
+/// Why there is no "verified": an unreadable file (exit code 2) or a check that failed (1).
+struct Failure {
+    code: i32,
+    message: String,
+    /// With `--keep-going`, every failed declaration in the order of the file: its name, the error, and
+    /// whether the check came to an end (a declaration that reached a limit is not wrong, only unchecked).
+    failed: Vec<(String, String, bool)>,
+}
+
+impl Failure {
+    fn new(code: i32, message: impl Into<String>) -> Self { Self { code, message: message.into(), failed: Vec::new() } }
+
+    fn of_declarations(env: &Environment, failed: &[(NameId, KernelError)], total: usize) -> Self {
+        let failed: Vec<_> = failed.iter().map(|(name, e)| {
+            (format_name(&env.arena, *name), format_kernel_error(&env.arena, e), !matches!(e, KernelError::ResourceLimit(_)))
+        }).collect();
+        let rejected = failed.iter().filter(|f| f.2).count();
+        let message = format!("{} of {total} declarations failed ({rejected} rejected, {} not checked to the end)", failed.len(), failed.len() - rejected);
+        Self { code: 1, message, failed }
+    }
+
+    /// Print it and return the exit code.
+    fn report(&self, label: &str, path: &str, json: bool) -> i32 {
+        if json {
+            let mut list = String::new();
+            for (i, (name, error, rejected)) in self.failed.iter().enumerate() {
+                list += if i == 0 { ",\"failed\":[" } else { "," };
+                list += &format!("{{\"name\":{},\"rejected\":{rejected},\"error\":{}}}", json_str(name), json_str(error));
+            }
+            if !list.is_empty() { list.push(']'); }
+            say!("{{\"ok\":false,\"file\":{},\"error\":{}{list}}}", json_str(path), json_str(&self.message));
+        } else {
+            eprintln!("{label} file={path}: {}", self.message);
+            for (name, error, _) in &self.failed { eprintln!("  '{name}': {error}"); }
+        }
+        self.code
+    }
 }
 
 /// Which arithmetic shortcuts the declarations of `path` justify. Reads the file only; the
@@ -350,10 +437,10 @@ fn run_builtins_file(path: &str) -> i32 {
         eprintln!("BUILTINS_FAIL file={path}: {}", format_parse_error(&env.arena, &e));
         return 1;
     }
-    println!("BUILTINS file={path} (declarations read, not verified)");
+    say!("BUILTINS file={path} (declarations read, not verified)");
     for (op, used, fingerprint) in env.builtin_report() {
         let state = if used { "shortcut" } else if fingerprint.is_some() { "unfolded" } else { "absent" };
-        println!("  Nat.{op:<11} {state:<9} {}", fingerprint.unwrap_or_default());
+        say!("  Nat.{op:<11} {state:<9} {}", fingerprint.unwrap_or_default());
     }
     0
 }
@@ -361,14 +448,7 @@ fn run_builtins_file(path: &str) -> i32 {
 fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
     let (env, stats, mib, secs) = match verify_file(path, opts) {
         Ok(v) => v,
-        Err((code, msg)) => {
-            if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
-            } else {
-                eprintln!("CHECK_FAIL file={path}: {msg}");
-            }
-            return code;
-        }
+        Err(failure) => return failure.report("CHECK_FAIL", path, opts.json),
     };
     let need_policy = opts.policy.forbid_sorry || opts.policy.allow_axioms.is_some();
     // Always audit: "verified" means little without the axioms it rests on.
@@ -377,7 +457,7 @@ fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
 
     if opts.json {
         let ok = violations.is_empty();
-        println!(
+        say!(
             "{{\"ok\":{},\"version\":{},\"file\":{},\"format_version\":{},\"decls\":{},\"env_decls\":{},\"lines\":{},\"theorems\":{},\"defs\":{},\"inductives\":{},\"axioms\":{},\"opaques\":{},\"quots\":{},\"mib\":{:.4},\"time_ms\":{:.2},\"decls_per_sec\":{:.0},\"mib_per_sec\":{:.2},\"arena_exprs\":{},\"audit\":{},\"policy_violations\":{}}}",
             ok,
             json_str(VERSION),
@@ -410,7 +490,7 @@ fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
         return 1;
     }
 
-    println!(
+    say!(
         "CHECK_OK file={} decls={} env_decls={} lines={} mib={:.2} time_ms={:.2} decls_per_sec={:.0} mib_per_sec={:.1} arena_exprs={}",
         path,
         stats.total_decls(),
@@ -430,16 +510,16 @@ fn run_check_file(path: &str, opts: &CheckOpts) -> i32 {
 fn print_axioms(report: &AuditReport) {
     let used: Vec<_> = report.axioms.iter().filter(|ax| ax.dependent_decls > 0).collect();
     if used.is_empty() {
-        println!("  axioms used: (none)");
+        say!("  axioms used: (none)");
     }
     for ax in used {
-        println!(
+        say!(
             "  axiom {:<36} [{}]  decls={}  theorems={}",
             ax.name, axiom_tag(ax), ax.dependent_decls, ax.dependent_theorems
         );
     }
     if !report.sorry_theorems.is_empty() {
-        println!("  WARNING: {} theorem(s) are not proved, they use sorryAx", report.sorry_theorems.len());
+        say!("  WARNING: {} theorem(s) are not proved, they use sorryAx", report.sorry_theorems.len());
     }
 }
 
@@ -458,21 +538,14 @@ fn axiom_tag(ax: &AxiomUsage) -> &'static str {
 fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
     let (env, stats, _mib, secs) = match verify_file(path, opts) {
         Ok(v) => v,
-        Err((code, msg)) => {
-            if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
-            } else {
-                eprintln!("AUDIT_FAIL file={path}: {msg}");
-            }
-            return code;
-        }
+        Err(failure) => return failure.report("AUDIT_FAIL", path, opts.json),
     };
 
     if let Some(target_name) = &opts.decl {
         let Some(id) = lookup_name(&env, target_name) else {
             let msg = format!("declaration '{target_name}' not found in environment");
             if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
+                say!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
             } else {
                 eprintln!("AUDIT_FAIL: {msg}");
             }
@@ -482,7 +555,7 @@ fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
         let violations = check_decl_policy(&info, &opts.policy);
         let ok = violations.is_empty();
         if opts.json {
-            println!(
+            say!(
                 "{{\"ok\":{},\"version\":{},\"file\":{},\"time_ms\":{:.2},\"decl\":{},\"policy_violations\":{}}}",
                 ok,
                 json_str(VERSION),
@@ -492,16 +565,16 @@ fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
                 violations_json(&violations),
             );
         } else {
-            println!("AUDIT_DECL {} ({})", info.name, info.kind.as_str());
+            say!("AUDIT_DECL {} ({})", info.name, info.kind.as_str());
             if info.axioms.is_empty() {
-                println!("  axioms: (none)");
+                say!("  axioms: (none)");
             } else {
-                println!("  axioms ({}): {}", info.axioms.len(), info.axioms.join(", "));
+                say!("  axioms ({}): {}", info.axioms.len(), info.axioms.join(", "));
             }
             if !info.non_standard_axioms.is_empty() {
-                println!("  non-standard axioms: {}", info.non_standard_axioms.join(", "));
+                say!("  non-standard axioms: {}", info.non_standard_axioms.join(", "));
             }
-            println!("  uses_sorry: {}  uses_quot: {}", info.uses_sorry, info.uses_quot);
+            say!("  uses_sorry: {}  uses_quot: {}", info.uses_sorry, info.uses_quot);
             for v in &violations {
                 eprintln!("POLICY_FAIL: {}", v.reason);
             }
@@ -513,7 +586,7 @@ fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
     let violations = check_axiom_policy(&report, &opts.policy);
     let ok = violations.is_empty();
     if opts.json {
-        println!(
+        say!(
             "{{\"ok\":{},\"version\":{},\"file\":{},\"decls\":{},\"env_decls\":{},\"time_ms\":{:.2},\"audit\":{},\"policy_violations\":{}}}",
             ok,
             json_str(VERSION),
@@ -525,7 +598,7 @@ fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
             violations_json(&violations),
         );
     } else {
-        println!(
+        say!(
             "AUDIT_OK file={} decls={} env_decls={} theorems={} axioms={} non_standard={} sorry_theorems={} uses_quot={} time_ms={:.2}",
             path,
             stats.total_decls(),
@@ -538,7 +611,7 @@ fn run_audit_file(path: &str, opts: &CheckOpts) -> i32 {
             secs * 1000.0
         );
         for ax in &report.axioms {
-            println!(
+            say!(
                 "  axiom {:<36} [{}]  decls={}  theorems={}",
                 ax.name, axiom_tag(ax), ax.dependent_decls, ax.dependent_theorems
             );
@@ -554,19 +627,12 @@ fn run_inspect_file(path: &str, opts: &CheckOpts) -> i32 {
     let target_name = opts.decl.as_deref().unwrap_or("");
     let (env, _stats, _mib, secs) = match verify_file(path, opts) {
         Ok(v) => v,
-        Err((code, msg)) => {
-            if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
-            } else {
-                eprintln!("INSPECT_FAIL file={path}: {msg}");
-            }
-            return code;
-        }
+        Err(failure) => return failure.report("INSPECT_FAIL", path, opts.json),
     };
     let Some(id) = lookup_name(&env, target_name) else {
         let msg = format!("declaration '{target_name}' not found in environment");
         if opts.json {
-            println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
+            say!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
         } else {
             eprintln!("INSPECT_FAIL: {msg}");
         }
@@ -574,7 +640,7 @@ fn run_inspect_file(path: &str, opts: &CheckOpts) -> i32 {
     };
     let info = inspect_decl(&env, id).expect("looked up name must exist");
     if opts.json {
-        println!(
+        say!(
             "{{\"ok\":true,\"version\":{},\"file\":{},\"time_ms\":{:.2},\"decl\":{}}}",
             json_str(VERSION),
             json_str(path),
@@ -587,14 +653,14 @@ fn run_inspect_file(path: &str, opts: &CheckOpts) -> i32 {
         } else {
             format!(".{{{}}}", info.level_params.join(", "))
         };
-        println!("{} {}{} : {}", info.kind.as_str(), info.name, lp, info.ty);
-        println!("  direct_deps ({}): {}", info.direct_deps.len(), info.direct_deps.join(", "));
+        say!("{} {}{} : {}", info.kind.as_str(), info.name, lp, info.ty);
+        say!("  direct_deps ({}): {}", info.direct_deps.len(), info.direct_deps.join(", "));
         if info.axioms.is_empty() {
-            println!("  axioms: (none)");
+            say!("  axioms: (none)");
         } else {
-            println!("  axioms ({}): {}", info.axioms.len(), info.axioms.join(", "));
+            say!("  axioms ({}): {}", info.axioms.len(), info.axioms.join(", "));
         }
-        println!("  uses_sorry: {}  uses_quot: {}", info.uses_sorry, info.uses_quot);
+        say!("  uses_sorry: {}  uses_quot: {}", info.uses_sorry, info.uses_quot);
     }
     0
 }
@@ -604,19 +670,12 @@ fn run_why_file(path: &str, opts: &CheckOpts) -> i32 {
     let to_name = opts.target.as_deref().unwrap_or("");
     let (env, _stats, _mib, secs) = match verify_file(path, opts) {
         Ok(v) => v,
-        Err((code, msg)) => {
-            if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
-            } else {
-                eprintln!("WHY_FAIL file={path}: {msg}");
-            }
-            return code;
-        }
+        Err(failure) => return failure.report("WHY_FAIL", path, opts.json),
     };
     let Some(from_id) = lookup_name(&env, from_name) else {
         let msg = format!("declaration '{from_name}' not found in environment");
         if opts.json {
-            println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
+            say!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
         } else {
             eprintln!("WHY_FAIL: {msg}");
         }
@@ -625,7 +684,7 @@ fn run_why_file(path: &str, opts: &CheckOpts) -> i32 {
     let Some(to_id) = lookup_name(&env, to_name) else {
         let msg = format!("target dependency '{to_name}' not found in environment");
         if opts.json {
-            println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
+            say!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
         } else {
             eprintln!("WHY_FAIL: {msg}");
         }
@@ -638,7 +697,7 @@ fn run_why_file(path: &str, opts: &CheckOpts) -> i32 {
             .as_deref()
             .map(json_str_array)
             .unwrap_or_else(|| "[]".into());
-        println!(
+        say!(
             "{{\"ok\":true,\"version\":{},\"file\":{},\"from\":{},\"to\":{},\"found\":{},\"path\":{},\"time_ms\":{:.2}}}",
             json_str(VERSION),
             json_str(path),
@@ -649,9 +708,9 @@ fn run_why_file(path: &str, opts: &CheckOpts) -> i32 {
             secs * 1000.0
         );
     } else if let Some(c) = chain {
-        println!("WHY_PATH ({} hops): {}", c.len().saturating_sub(1), c.join(" -> "));
+        say!("WHY_PATH ({} hops): {}", c.len().saturating_sub(1), c.join(" -> "));
     } else {
-        println!("WHY_NONE: '{from_name}' does not depend on '{to_name}'");
+        say!("WHY_NONE: '{from_name}' does not depend on '{to_name}'");
     }
     0
 }
@@ -660,19 +719,12 @@ fn run_rdeps_file(path: &str, opts: &CheckOpts) -> i32 {
     let target_name = opts.decl.as_deref().unwrap_or("");
     let (env, _stats, _mib, secs) = match verify_file(path, opts) {
         Ok(v) => v,
-        Err((code, msg)) => {
-            if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
-            } else {
-                eprintln!("RDEPS_FAIL file={path}: {msg}");
-            }
-            return code;
-        }
+        Err(failure) => return failure.report("RDEPS_FAIL", path, opts.json),
     };
     let Some(id) = lookup_name(&env, target_name) else {
         let msg = format!("declaration '{target_name}' not found in environment");
         if opts.json {
-            println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
+            say!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
         } else {
             eprintln!("RDEPS_FAIL: {msg}");
         }
@@ -680,7 +732,7 @@ fn run_rdeps_file(path: &str, opts: &CheckOpts) -> i32 {
     };
     let deps = reverse_dependents(&env, id);
     if opts.json {
-        println!(
+        say!(
             "{{\"ok\":true,\"version\":{},\"file\":{},\"decl\":{},\"count\":{},\"reverse_dependents\":{},\"time_ms\":{:.2}}}",
             json_str(VERSION),
             json_str(path),
@@ -690,9 +742,9 @@ fn run_rdeps_file(path: &str, opts: &CheckOpts) -> i32 {
             secs * 1000.0
         );
     } else {
-        println!("RDEPS {target_name} ({} direct dependents):", deps.len());
+        say!("RDEPS {target_name} ({} direct dependents):", deps.len());
         for d in &deps {
-            println!("  {d}");
+            say!("  {d}");
         }
     }
     0
@@ -701,14 +753,7 @@ fn run_rdeps_file(path: &str, opts: &CheckOpts) -> i32 {
 fn run_list_file(path: &str, opts: &CheckOpts) -> i32 {
     let (env, _stats, _mib, secs) = match verify_file(path, opts) {
         Ok(v) => v,
-        Err((code, msg)) => {
-            if opts.json {
-                println!("{{\"ok\":false,\"file\":{},\"error\":{}}}", json_str(path), json_str(&msg));
-            } else {
-                eprintln!("LIST_FAIL file={path}: {msg}");
-            }
-            return code;
-        }
+        Err(failure) => return failure.report("LIST_FAIL", path, opts.json),
     };
     let items = list_decls(&env, opts.kind, opts.prefix.as_deref());
     if opts.json {
@@ -724,7 +769,7 @@ fn run_list_file(path: &str, opts: &CheckOpts) -> i32 {
             ));
         }
         arr.push(']');
-        println!(
+        say!(
             "{{\"ok\":true,\"version\":{},\"file\":{},\"count\":{},\"decls\":{},\"time_ms\":{:.2}}}",
             json_str(VERSION),
             json_str(path),
@@ -733,9 +778,9 @@ fn run_list_file(path: &str, opts: &CheckOpts) -> i32 {
             secs * 1000.0
         );
     } else {
-        println!("LIST_OK file={} count={}", path, items.len());
+        say!("LIST_OK file={} count={}", path, items.len());
         for (name, kind) in &items {
-            println!("  {:<11} {}", kind.as_str(), name);
+            say!("  {:<11} {}", kind.as_str(), name);
         }
     }
     0
@@ -838,7 +883,7 @@ fn generate_export_file(path: &str, n_decls: usize) {
     write_export_stream(&mut w, n_decls).expect("failed writing export stream");
     w.flush().expect("failed flushing export file");
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    println!(
+    say!(
         "GENERATED file={} target_decls={} bytes={} ({:.2} MiB)",
         path,
         n_decls,
@@ -1023,7 +1068,7 @@ fn bench_lean4export_tier(label: &str, n_decls: usize) {
     let elapsed = t0.elapsed();
     let secs = elapsed.as_secs_f64();
     let mib = bytes / (1024.0 * 1024.0);
-    println!(
+    say!(
         "[export] {:<20} ({:>6} decls, {:>6} lines, {:>5.2} MiB): {:>7.2} ms ({:>7.0} decls/s, {:>5.1} MiB/s)",
         label,
         stats.total_decls(),
@@ -1056,7 +1101,7 @@ fn bench_arena_hash_consing() {
     }
     let elapsed = t0.elapsed();
     let total_ops = (n as f64) * 2.0;
-    println!(
+    say!(
         "[1] Arena interning ({} unique + {} hits): {:.2} ms ({:.0} ops/sec)",
         n,
         hits,
@@ -1285,7 +1330,7 @@ fn bench_church_reduction() {
     })
     .expect("Church 25 * 40 = 1000 must verify");
     let elapsed = t0.elapsed();
-    println!(
+    say!(
         "[2] Stress A — Church mul 25*40 == 1000 by refl: {:.3} ms (arena nodes: {})",
         elapsed.as_secs_f64() * 1000.0,
         env.arena.expr_len()
@@ -1359,7 +1404,7 @@ fn bench_nat_iota_reduction() {
         })
         .expect("Nat.mul 30 40 == 1200 via Nat.rec must verify");
     let elapsed = t0.elapsed();
-    println!(
+    say!(
         "[3] Stress B — Nat.rec iota mul 30*40 == 1200 by refl: {:.3} ms (arena nodes: {})",
         elapsed.as_secs_f64() * 1000.0,
         s.env.arena.expr_len()
@@ -1444,7 +1489,7 @@ fn bench_ackermann(print: bool) -> f64 {
         .expect("ack 3 5 == 253 must verify");
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if print {
-        println!(
+        say!(
             "[4] Stress C — Ackermann ack(3, 5) == 253 by refl: {:.3} ms (arena nodes: {})",
             ms,
             s.env.arena.expr_len()
@@ -1631,7 +1676,7 @@ fn bench_primality_reflection(print: bool) -> f64 {
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     if print {
-        println!(
+        say!(
             "[5] Stress D — Primality reflection (51=F, 53=T, 97=T by refl): {:.3} ms (arena nodes: {})",
             ms,
             s.env.arena.expr_len()
@@ -1698,7 +1743,7 @@ fn bench_parallel_theorems() {
     let dp = tp.elapsed();
     assert!(rp.iter().all(|r| r.is_ok()));
 
-    println!(
+    say!(
         "[6] Parallel theorem batch ({} decls): 1T = {:.2} ms ({:.0} decls/s) | {}T = {:.2} ms ({:.0} decls/s, {:.2}x)",
         count,
         d1.as_secs_f64() * 1000.0,
