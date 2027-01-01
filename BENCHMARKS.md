@@ -1,5 +1,31 @@
 # Rigor Benchmarks & Optimization Report
 
+## Version 0.5.1: `Init`, `Std` and `Lean` of Lean v4.37.1 (2027-01-02)
+
+Linux virtual machine, 4 cores of an Intel Xeon at 2.8 GHz, 15 GB of memory. The programs ran one after the
+other in turn, two to nine times each (`--sequential` once); the machine's speed varies, so the table gives the fastest and the slowest run.
+Wall time and peak memory from `/usr/bin/time`. The exports come from the `leanexport` that is part of Lean
+v4.37.1 (`leanexport Std > Std.ndjson`); making them is not included.
+
+| Library | Declarations | Export | Checker | Wall time | Peak memory |
+| :--- | ---: | ---: | :--- | ---: | ---: |
+| `Init` | 61,002 | 352 MiB | `leanchecker --fresh` | 56.4–57.9 s | 626 MB |
+| `Init` | | | Rigor 0.5.0 | 28.9–38.3 s | 428–452 MB |
+| `Init` | | | Rigor 0.5.1 | 12.8–19.7 s | 382 MB |
+| `Init` | | | Rigor 0.5.0, `--sequential` | 74.7 s | 405 MB |
+| `Init` | | | Rigor 0.5.1, `--sequential` | 59.4 s | 366 MB |
+| `Std` | 100,375 | 578 MiB | `leanchecker --fresh` | 90.3–98.4 s | 961 MB |
+| `Std` | | | Rigor 0.5.0 | killed, more than 15 GB | |
+| `Std` | | | Rigor 0.5.1 | 19.1–27.1 s | 512 MB |
+| `Std` | | | Rigor 0.5.1, `--sequential` | 90.6 s | 515 MB |
+| `Lean` | 175,734 | 774 MiB | `leanchecker --fresh` | 122.4–127.7 s | 1,708 MB |
+| `Lean` | | | Rigor 0.5.1 | 27.9–40.0 s | 798 MB |
+
+What changed since 0.5.0: an inductive type no longer copies the table of declarations; one byte of the hash
+per slot of the term index saves most visits to the terms themselves; a term with a part that only the
+worker has is not looked up in the shared arena; the records that make up most of an export are read
+without building a JSON tree.
+
 ## 0. Full Lean 4 `Init` and `Std` libraries vs `leanchecker --fresh` (2026-11-22)
 
 Measured on the same Apple M4 (10 cores) with `/usr/bin/time -l` on an idle machine against Lean 4

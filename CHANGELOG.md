@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.5.1] - 2027-01-02
+
+No way to prove `False` is known in 0.5.0, and this release fixes none. It accepts valid declarations
+that 0.5.0 refused, refuses one kind that Lean refuses, and needs less time and memory.
+
+### Fixed (valid declarations that were refused)
+- `Std` of Lean v4.37.1 ran out of memory. The fingerprint of `Nat.gcd` changed because that release
+  packages the proofs inside the definition differently, so the arithmetic shortcut stayed off and two
+  proofs about hours and weeks unfolded it on large numbers. Fingerprints now count a theorem, with its
+  arguments, only as "a proof". The definitions of Lean v4.29.1 and of v4.35.0 to v4.37.1 are known too.
+- A type nested in a type that is itself nested (`inductive T | of : Tree T → T`, where `Tree` contains
+  `List (Tree α)`), or nested in a member of a mutual block. Nested types are now expanded as in Lean.
+- A nested family that ignores its parameter, and a field whose type mentions the new type but reduces to
+  one that does not (`K Nat T` with `K α β := α`).
+- Projections from a structure in a mutual block and from a type with indices. Structure eta for the
+  structures of a mutual block without recursion, and in the recursors of nested types.
+
+### Fixed (refused by Lean, accepted before)
+- A nested type indexed by the type being defined (`X.node : (x : X) → J X x → X`). No proof of `False`
+  from it is known.
+
+### Added
+- `--keep-going` checks every declaration and lists all that fail, apart from those that only reached a
+  limit; with `--json` as the array `failed`.
+- A limit on the terms one declaration may create (30 million, 4 million in the browser), so that a
+  proof that is too expensive ends as "not checked" instead of filling the memory.
+- Tests: 1,538 declarations with the recorded verdict of Lean v4.37.1's kernel, and the recursors that
+  Lean derives for 400 random inductive types.
+
+### Changed
+- `Init` of Lean v4.37.1 takes about half the time it took with 0.5.0 on 4 cores (13 to 20 s instead of
+  29 to 38 s) and 382 MB instead of 428 to 452 MB; on one thread 59 s instead of 75 s.
+- Errors found by a worker thread print the terms they are about instead of `<temp expr #…>`.
+- `rigor-bench … | head` no longer panics; the exit code is still the verdict. Output that cannot be
+  written for another reason is exit code 2. Options may come before the file.
+- API: `check_inductive_block` takes the declarations by `&mut` (it no longer copies them for every
+  inductive type), `Limits` has the field `max_terms` and `RecursorInfo` the field `major`,
+  `Environment::check_deferred_all` is new, and the unused `expr_mentions_fvar` is gone.
+
 ## [0.5.0] - 2026-12-24
 
 ### Fixed (kernel soundness: each of these let a crafted export prove `False`)
